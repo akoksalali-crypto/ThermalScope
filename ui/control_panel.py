@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QTabWidget,
@@ -22,7 +23,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.camera_discovery import CameraDevice
+from core.camera_discovery import (
+    CameraDevice,
+    DEMO_MICROSCOPE_INDEX,
+    DEMO_THERMAL_INDEX,
+)
 from core.compositor import DisplayMode
 from core.config_manager import AlignmentProfile, AppConfig, RESOLUTION_PRESETS, RulerProfile
 from core.thermal_parser import PALETTE_NAMES
@@ -68,7 +73,8 @@ class ControlPanel(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("ControlPanelFrame")
-        self.setFixedWidth(346)
+        self.setFixedWidth(372)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
         self._block_signals = False
 
         root = QVBoxLayout(self)
@@ -91,28 +97,39 @@ class ControlPanel(QFrame):
         sa.setWidget(inner)
         return sa
 
+    @staticmethod
+    def _configure_combo(combo: QComboBox) -> QComboBox:
+        combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        combo.setMinimumContentsLength(10)
+        combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        return combo
+
     def _build_camera_tab(self) -> None:
         w = QWidget()
         lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(8)
 
         gb_hw = QGroupBox("Donanım Seçimi (DirectShow / Demo)")
         form = QFormLayout(gb_hw)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         form.setSpacing(6)
 
-        self.micro_combo = QComboBox()
-        self.res_combo = QComboBox()
+        self.micro_combo = self._configure_combo(QComboBox())
+        self.res_combo = self._configure_combo(QComboBox())
         for label, mw, mh, mfps in RESOLUTION_PRESETS:
             self.res_combo.addItem(label, (mw, mh, mfps))
-        self.thermal_combo = QComboBox()
+        self.thermal_combo = self._configure_combo(QComboBox())
         self.refresh_cams_btn = QPushButton("Kameraları Yenile")
         self.kiosk_mode_chk = QCheckBox("Açılışta Kiosk Modu (Tam Ekran Cihaz)")
 
         form.addRow("4K Mikroskop:", self.micro_combo)
         form.addRow("Çözünürlük:", self.res_combo)
         form.addRow("Termal P2 Pro:", self.thermal_combo)
-        form.addRow("", self.refresh_cams_btn)
-        form.addRow("", self.kiosk_mode_chk)
+        form.addRow(self.refresh_cams_btn)
+        form.addRow(self.kiosk_mode_chk)
         lay.addWidget(gb_hw)
 
         gb_demo = QGroupBox("Sanal Demo Simülasyonu")
@@ -161,6 +178,7 @@ class ControlPanel(QFrame):
     def _build_thermal_tab(self) -> None:
         w = QWidget()
         lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(8)
 
         gb_vis = QGroupBox("Görünüm ve Palet")
@@ -175,7 +193,7 @@ class ControlPanel(QFrame):
         op_row.addWidget(self.opacity_lbl)
         form.addRow("Opaklık (F6/F7):", op_row)
 
-        self.palette_combo = QComboBox()
+        self.palette_combo = self._configure_combo(QComboBox())
         self.palette_combo.addItems(PALETTE_NAMES)
         form.addRow("Palet (F8):", self.palette_combo)
 
@@ -183,7 +201,7 @@ class ControlPanel(QFrame):
         form.addRow(self.hotspot_chk)
         lay.addWidget(gb_vis)
 
-        gb_rad = QGroupBox("Radyometrik Kalibrasyon & Alarm")
+        gb_rad = QGroupBox("Radyometrik Kalibrasyon && Alarm")
         rform = QFormLayout(gb_rad)
 
         self.emissivity_spin = QDoubleSpinBox()
@@ -283,12 +301,13 @@ class ControlPanel(QFrame):
     def _build_alignment_tab(self) -> None:
         w = QWidget()
         lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(8)
 
         gb_prof = QGroupBox("Hizalama Profili")
         play = QVBoxLayout(gb_prof)
         top_row = QHBoxLayout()
-        self.align_profile_combo = QComboBox()
+        self.align_profile_combo = self._configure_combo(QComboBox())
         self.align_add_btn = QPushButton("+")
         self.align_add_btn.setFixedWidth(28)
         self.align_del_btn = QPushButton("-")
@@ -298,13 +317,13 @@ class ControlPanel(QFrame):
         top_row.addWidget(self.align_del_btn)
         play.addLayout(top_row)
 
-        self.align_mode_combo = QComboBox()
+        self.align_mode_combo = self._configure_combo(QComboBox())
         self.align_mode_combo.addItem("5-Parametre (X/Y/Ölçek/Açı)", "affine")
         self.align_mode_combo.addItem("4-Nokta Perspektif (Homografi)", "homography")
         play.addWidget(self.align_mode_combo)
         lay.addWidget(gb_prof)
 
-        gb_dof = QGroupBox("Paralaks & Perspektif Ayarları")
+        gb_dof = QGroupBox("Paralaks && Perspektif Ayarları")
         form = QFormLayout(gb_dof)
 
         self.align_x_spin = QSpinBox()
@@ -373,12 +392,13 @@ class ControlPanel(QFrame):
     def _build_ruler_tab(self) -> None:
         w = QWidget()
         lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(8)
 
         gb_prof = QGroupBox("Optik Zoom Profili")
         play = QVBoxLayout(gb_prof)
         prow = QHBoxLayout()
-        self.ruler_profile_combo = QComboBox()
+        self.ruler_profile_combo = self._configure_combo(QComboBox())
         self.ruler_add_btn = QPushButton("+")
         self.ruler_add_btn.setFixedWidth(28)
         self.ruler_del_btn = QPushButton("-")
@@ -417,7 +437,7 @@ class ControlPanel(QFrame):
         gb_grid = QGroupBox("Milimetrik Referans Izgara (F10)")
         glay = QHBoxLayout(gb_grid)
         self.grid_chk = QCheckBox("Izgara Göster")
-        self.grid_spacing_combo = QComboBox()
+        self.grid_spacing_combo = self._configure_combo(QComboBox())
         self.grid_spacing_combo.addItem("0.5 mm", 0.5)
         self.grid_spacing_combo.addItem("1.0 mm", 1.0)
         glay.addWidget(self.grid_chk)
@@ -449,6 +469,7 @@ class ControlPanel(QFrame):
     def _build_report_tab(self) -> None:
         w = QWidget()
         lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(10)
 
         gb_snap = QGroupBox("Onarım Öncesi / Sonrası Kıyaslama")
@@ -532,8 +553,10 @@ class ControlPanel(QFrame):
             self.micro_combo.clear()
             self.thermal_combo.clear()
             for dev in devices:
-                self.micro_combo.addItem(dev.name, dev)
-                self.thermal_combo.addItem(dev.name, dev)
+                if not dev.is_demo or dev.index == DEMO_MICROSCOPE_INDEX:
+                    self.micro_combo.addItem(dev.name, dev)
+                if not dev.is_demo or dev.index == DEMO_THERMAL_INDEX:
+                    self.thermal_combo.addItem(dev.name, dev)
 
             for i in range(self.micro_combo.count()):
                 d = self.micro_combo.itemData(i)

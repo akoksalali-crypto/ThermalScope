@@ -65,7 +65,8 @@ if ($Kiosk) {
         Copy-Item -Path $InstallerSrc -Destination (Join-Path $KioskOut "install_kiosk.ps1") -Force
     }
     $KioskConfig = Join-Path $KioskOut "config.json"
-    '{"kiosk_mode": true}' | Set-Content -Path $KioskConfig -Encoding UTF8
+    $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($KioskConfig, '{"kiosk_mode": true}', $Utf8NoBom)
 
     $TargetExe = Join-Path $KioskOut "ThermalScope.exe"
     Write-Host "ThermalScope Kiosk bundle ready: $KioskOut" -ForegroundColor Green

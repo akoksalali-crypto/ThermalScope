@@ -29,6 +29,15 @@ def test_config_roundtrip(tmp_path):
     assert loaded.ruler_profiles["BGA"].px_per_mm == 145.0
 
 
+def test_config_loads_utf8_bom(tmp_path):
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_bytes(b'\xef\xbb\xbf{"kiosk_mode": true, "display_mode": "SIDE_BY_SIDE"}')
+    mgr = ConfigManager(cfg_file)
+    loaded = mgr.load()
+    assert loaded.kiosk_mode is True
+    assert loaded.display_mode == "SIDE_BY_SIDE"
+
+
 def test_generate_turkish_pdf_report_and_archive(tmp_path):
     before = np.zeros((360, 640, 3), dtype=np.uint8)
     before[:, :, 2] = 200

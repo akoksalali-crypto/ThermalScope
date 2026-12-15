@@ -46,6 +46,7 @@ class MicroscopeThread(QThread):
         self._device_path: str = ""
         self._vid_pid: str = ""
         self._kiosk_strict: bool = False
+        self._exclude_indices: set[int] = set()
         self._width: int = 1920
         self._height: int = 1080
         self._target_fps: int = 60
@@ -66,6 +67,7 @@ class MicroscopeThread(QThread):
         device_path: str = "",
         vid_pid: str = "",
         kiosk_strict: bool = False,
+        exclude_indices: Optional[set[int]] = None,
     ) -> None:
         with self._lock:
             self._device_index = int(device_index)
@@ -76,8 +78,14 @@ class MicroscopeThread(QThread):
             self._device_path = device_path
             self._vid_pid = vid_pid
             self._kiosk_strict = bool(kiosk_strict)
+            if exclude_indices is not None:
+                self._exclude_indices = set(exclude_indices)
             self._reconfigure = True
         self._cfg_event.set()
+
+    def set_exclude_indices(self, indices: set[int]) -> None:
+        with self._lock:
+            self._exclude_indices = set(indices)
 
     def set_sleeping(self, sleeping: bool) -> None:
         with self._lock:
@@ -139,29 +147,45 @@ class MicroscopeThread(QThread):
         return cap
 
     def _resolve_reconnected_index(
-        self, dev_idx: int, dev_name: str, dev_path: str, vid_pid: str
+        self,
+        dev_idx: int,
+        dev_name: str,
+        dev_path: str,
+        vid_pid: str,
+        exclude_indices: set[int],
     ) -> int:
         devices = enumerate_cameras(include_demo=False)
         if not devices:
-            return dev_idx
+            return -1 if (dev_idx < 0 or dev_idx in exclude_indices) else dev_idx
         matched = resolve_camera_device(
             devices,
             saved_index=dev_idx,
             saved_name=dev_name,
             saved_path=dev_path,
             saved_vid_pid=vid_pid,
+            exclude_indices=exclude_indices,
             prefer_p2pro=False,
             allow_demo_fallback=False,
         )
         if matched is None:
-            return dev_idx
-        if matched.index != dev_idx:
-            with self._lock:
+            return -1
+        rebound_dev: Optional[CameraDevice] = None
+        with self._lock:
+            if (
+                self._reconfigure
+                or self._sleeping
+                or self._device_index != dev_idx
+                or self._device_index in (DEMO_MICROSCOPE_INDEX, DEMO_THERMAL_INDEX)
+            ):
+                return -1
+            if matched.index != dev_idx:
                 self._device_index = matched.index
                 self._device_name = matched.raw_name or matched.name
                 self._device_path = matched.device_path
                 self._vid_pid = matched.vid_pid
-            self.device_rebound.emit(matched)
+                rebound_dev = matched
+        if rebound_dev is not None:
+            self.device_rebound.emit(rebound_dev)
         return matched.index
 
     def run(self) -> None:
@@ -202,6 +226,8 @@ class MicroscopeThread(QThread):
                     cap = None
                 consecutive_failures = 0
                 tried_direct_open = False
+                fps_count = 0
+                fps_t0 = 0.0
 
             if dev_idx == DEMO_MICROSCOPE_INDEX:
                 self._set_conn_state(True, "")
@@ -238,17 +264,32 @@ class MicroscopeThread(QThread):
                     if not self._running:
                         break
                     with self._lock:
-                        if self._sleeping or self._device_index == DEMO_MICROSCOPE_INDEX:
+                        if (
+                            self._sleeping
+                            or self._reconfigure
+                            or self._device_index == DEMO_MICROSCOPE_INDEX
+                        ):
                             continue
                         cur_idx = self._device_index
                         cur_name = self._device_name
                         cur_path = self._device_path
                         cur_vp = self._vid_pid
+                        cur_excl = set(self._exclude_indices)
                     target_idx = self._resolve_reconnected_index(
-                        cur_idx, cur_name, cur_path, cur_vp
+                        cur_idx, cur_name, cur_path, cur_vp, cur_excl
                     )
                     if target_idx >= 0:
-                        cap = self._open_live_capture(target_idx, width, height, target_fps)
+                        with self._lock:
+                            still_valid = not (
+                                self._reconfigure
+                                or self._sleeping
+                                or self._device_index == DEMO_MICROSCOPE_INDEX
+                            )
+                        if still_valid:
+                            cap = self._open_live_capture(target_idx, width, height, target_fps)
+                            if cap is not None:
+                                consecutive_failures = 0
+                                self._set_conn_state(True, "")
                     continue
 
                 consecutive_failures = 0
@@ -320,6 +361,7 @@ class ThermalThread(QThread):
         self._device_path: str = ""
         self._vid_pid: str = ""
         self._kiosk_strict: bool = False
+        self._exclude_indices: set[int] = set()
 
         self._latest_raw: Optional[np.ndarray] = None
         self._measured_fps: float = 0.0
@@ -334,6 +376,7 @@ class ThermalThread(QThread):
         device_path: str = "",
         vid_pid: str = "",
         kiosk_strict: bool = False,
+        exclude_indices: Optional[set[int]] = None,
     ) -> None:
         with self._lock:
             self._device_index = int(device_index)
@@ -341,8 +384,14 @@ class ThermalThread(QThread):
             self._device_path = device_path
             self._vid_pid = vid_pid
             self._kiosk_strict = bool(kiosk_strict)
+            if exclude_indices is not None:
+                self._exclude_indices = set(exclude_indices)
             self._reconfigure = True
         self._cfg_event.set()
+
+    def set_exclude_indices(self, indices: set[int]) -> None:
+        with self._lock:
+            self._exclude_indices = set(indices)
 
     def set_sleeping(self, sleeping: bool) -> None:
         with self._lock:
@@ -404,29 +453,45 @@ class ThermalThread(QThread):
         return None, "", None
 
     def _resolve_reconnected_index(
-        self, dev_idx: int, dev_name: str, dev_path: str, vid_pid: str
+        self,
+        dev_idx: int,
+        dev_name: str,
+        dev_path: str,
+        vid_pid: str,
+        exclude_indices: set[int],
     ) -> int:
         devices = enumerate_cameras(include_demo=False)
         if not devices:
-            return dev_idx
+            return -1 if (dev_idx < 0 or dev_idx in exclude_indices) else dev_idx
         matched = resolve_camera_device(
             devices,
             saved_index=dev_idx,
             saved_name=dev_name,
             saved_path=dev_path,
             saved_vid_pid=vid_pid,
+            exclude_indices=exclude_indices,
             prefer_p2pro=True,
             allow_demo_fallback=False,
         )
         if matched is None:
-            return dev_idx
-        if matched.index != dev_idx:
-            with self._lock:
+            return -1
+        rebound_dev: Optional[CameraDevice] = None
+        with self._lock:
+            if (
+                self._reconfigure
+                or self._sleeping
+                or self._device_index != dev_idx
+                or self._device_index in (DEMO_MICROSCOPE_INDEX, DEMO_THERMAL_INDEX)
+            ):
+                return -1
+            if matched.index != dev_idx:
                 self._device_index = matched.index
                 self._device_name = matched.raw_name or matched.name
                 self._device_path = matched.device_path
                 self._vid_pid = matched.vid_pid
-            self.device_rebound.emit(matched)
+                rebound_dev = matched
+        if rebound_dev is not None:
+            self.device_rebound.emit(rebound_dev)
         return matched.index
 
     def run(self) -> None:
@@ -465,6 +530,8 @@ class ThermalThread(QThread):
                     cap = None
                 consecutive_failures = 0
                 tried_direct_open = False
+                fps_count = 0
+                fps_t0 = 0.0
 
             if dev_idx == DEMO_THERMAL_INDEX:
                 self._set_conn_state(True, "")
@@ -500,17 +567,35 @@ class ThermalThread(QThread):
                     if not self._running:
                         break
                     with self._lock:
-                        if self._sleeping or self._device_index == DEMO_THERMAL_INDEX:
+                        if (
+                            self._sleeping
+                            or self._reconfigure
+                            or self._device_index == DEMO_THERMAL_INDEX
+                        ):
                             continue
                         cur_idx = self._device_index
                         cur_name = self._device_name
                         cur_path = self._device_path
                         cur_vp = self._vid_pid
+                        cur_excl = set(self._exclude_indices)
                     target_idx = self._resolve_reconnected_index(
-                        cur_idx, cur_name, cur_path, cur_vp
+                        cur_idx, cur_name, cur_path, cur_vp, cur_excl
                     )
                     if target_idx >= 0:
-                        cap, backend_label, probe_frame = self._open_p2pro_capture(target_idx)
+                        with self._lock:
+                            still_valid = not (
+                                self._reconfigure
+                                or self._sleeping
+                                or self._device_index == DEMO_THERMAL_INDEX
+                            )
+                        if still_valid:
+                            cap, backend_label, probe_frame = self._open_p2pro_capture(target_idx)
+                            if cap is not None:
+                                consecutive_failures = 0
+                                self._set_conn_state(True, "")
+                                if probe_frame is not None:
+                                    with self._lock:
+                                        self._latest_raw = probe_frame
                     continue
 
                 consecutive_failures = 0

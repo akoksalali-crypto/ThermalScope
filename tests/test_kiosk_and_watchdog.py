@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt
 import core.capture_threads as ct_mod
 from core.camera_discovery import (
     DEMO_MICROSCOPE_INDEX,
+    DEMO_THERMAL_INDEX,
     CameraDevice,
     resolve_camera_device,
 )
@@ -286,6 +287,151 @@ def test_headless_kiosk_main_window_smoke(tmp_path, monkeypatch):
         win.kiosk_edge_toggle_btn.click()
         app.processEvents()
         assert win.control_panel.isVisible() is False
+    finally:
+        win._force_quit = True
+        win.close()
+        app.processEvents()
+
+
+def test_thermal_watchdog_excludes_microscope_and_respects_demo_switch(monkeypatch):
+    class FakeClosedCap:
+        def __init__(self, idx, backend):
+            self.idx = idx
+
+        def isOpened(self):
+            return False
+
+        def set(self, prop, val):
+            return True
+
+        def read(self):
+            return False, None
+
+        def release(self):
+            pass
+
+    cam0 = CameraDevice(
+        index=0,
+        name="[0] Integrated Camera (174F:1801)",
+        backend="dshow",
+        raw_name="Integrated Camera",
+        device_path=r"\\?\usb#vid_174f&pid_1801",
+        vid_pid="174F:1801",
+    )
+    monkeypatch.setattr(ct_mod.cv2, "VideoCapture", FakeClosedCap)
+    monkeypatch.setattr(ct_mod, "enumerate_cameras", lambda include_demo=False: [cam0])
+    monkeypatch.setattr(ThermalThread, "RECONNECT_INTERVAL_SEC", 0.05)
+
+    rebound = []
+    thread = ThermalThread()
+    thread.device_rebound.connect(lambda dev: rebound.append(dev.index))
+    thread.configure(
+        1,
+        device_name="P2 Pro",
+        vid_pid="0BDA:5830",
+        exclude_indices={0},
+    )
+    thread.start()
+    try:
+        time.sleep(0.18)
+        assert thread.is_connected() is False
+        assert rebound == []
+
+        thread.configure(DEMO_THERMAL_INDEX)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            raw, _fps = thread.get_latest_raw()
+            if thread.is_connected() and raw is not None:
+                break
+            time.sleep(0.02)
+
+        raw, _fps = thread.get_latest_raw()
+        assert thread.is_connected() is True
+        assert raw is not None
+        assert raw.shape == (384, 256, 2)
+        assert rebound == []
+    finally:
+        thread.stop()
+
+
+def test_control_panel_demo_filtering_and_no_panel_overlap(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    for kiosk, size in [(False, (1280, 720)), (True, (1366, 768))]:
+        cfg_mgr = ConfigManager(tmp_path / f"cfg_{kiosk}.json")
+        win = MainWindow(
+            config_manager=cfg_mgr,
+            demo_mode=True,
+            enable_tray=False,
+            kiosk_mode=kiosk,
+        )
+        try:
+            win.resize(*size)
+            if kiosk:
+                win.control_panel.setVisible(True)
+            win.show()
+            app.processEvents()
+
+            cp = win.control_panel
+            micro_ids = [
+                cp.micro_combo.itemData(i).index for i in range(cp.micro_combo.count())
+            ]
+            therm_ids = [
+                cp.thermal_combo.itemData(i).index for i in range(cp.thermal_combo.count())
+            ]
+            assert DEMO_MICROSCOPE_INDEX in micro_ids
+            assert DEMO_THERMAL_INDEX not in micro_ids
+            assert DEMO_THERMAL_INDEX in therm_ids
+            assert DEMO_MICROSCOPE_INDEX not in therm_ids
+
+            assert win.viewport.geometry().right() < cp.geometry().left()
+            if kiosk and win.kiosk_edge_toggle_btn is not None:
+                assert win.viewport.geometry().right() < win.kiosk_edge_toggle_btn.geometry().left()
+                assert win.kiosk_edge_toggle_btn.geometry().right() < cp.geometry().left()
+
+            assert cp.width() == 372
+            assert cp.tabs.geometry().right() < cp.width()
+            for ti in range(cp.tabs.count()):
+                cp.tabs.setCurrentIndex(ti)
+                app.processEvents()
+                sa = cp.tabs.widget(ti)
+                inner = sa.widget()
+                assert sa.geometry().width() <= cp.tabs.width()
+                if app.platformName() != "offscreen":
+                    assert inner.minimumSizeHint().width() <= sa.viewport().width()
+        finally:
+            win._force_quit = True
+            win.close()
+            app.processEvents()
+
+
+def test_confirm_and_exit_quits_qapplication_with_tray_enabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg_mgr = ConfigManager(tmp_path / "cfg_tray_exit.json")
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        demo_mode=True,
+        enable_tray=False,
+        kiosk_mode=False,
+    )
+    quit_called = []
+    monkeypatch.setattr(QApplication, "quit", lambda: quit_called.append(True))
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.Yes
+    )
+    try:
+        win._enable_tray = True
+        win._confirm_and_exit()
+        app.processEvents()
+        assert win._force_quit is True
+        assert bool(quit_called) is True
     finally:
         win._force_quit = True
         win.close()

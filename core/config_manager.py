@@ -141,8 +141,12 @@ class ConfigManager:
             return self.config
 
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
+            self.config = AppConfig()
+            return self.config
+
+        if not isinstance(raw, dict):
             self.config = AppConfig()
             return self.config
 

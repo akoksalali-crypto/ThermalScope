@@ -197,9 +197,10 @@ class MainWindow(QMainWindow):
         top_bar = QFrame()
         top_bar.setObjectName("TopToolbar")
         top_bar.setFixedHeight(44)
+        top_bar.setStyleSheet("QPushButton { padding: 4px 7px; }")
         tlay = QHBoxLayout(top_bar)
-        tlay.setContentsMargins(10, 4, 10, 4)
-        tlay.setSpacing(6)
+        tlay.setContentsMargins(8, 4, 8, 4)
+        tlay.setSpacing(4)
 
         brand = QLabel("THERMALSCOPE")
         brand.setStyleSheet("color:#F59E0B; font-weight:800; font-size:13px; letter-spacing:0.6px;")
@@ -267,7 +268,7 @@ class MainWindow(QMainWindow):
         # Workspace body (maximized viewport + optional kiosk edge tab + collapsible side panel)
         body_hbox = QHBoxLayout()
         body_hbox.setContentsMargins(4, 4, 4, 4)
-        body_hbox.setSpacing(4)
+        body_hbox.setSpacing(6)
 
         self.viewport = ViewportWidget()
         self.control_panel = ControlPanel()
@@ -276,18 +277,18 @@ class MainWindow(QMainWindow):
         body_hbox.addWidget(self.viewport, 1)
         if self._kiosk_mode:
             self.kiosk_edge_toggle_btn = QPushButton("◀\nA\nY\nA\nR")
-            self.kiosk_edge_toggle_btn.setFixedWidth(24)
+            self.kiosk_edge_toggle_btn.setFixedWidth(28)
             self.kiosk_edge_toggle_btn.setToolTip("Ayar Panelini Aç/Gizle")
             self.kiosk_edge_toggle_btn.setStyleSheet(
-                "QPushButton { background:#1B1F24; color:#F59E0B; border:1px solid #36404E; font-weight:700; padding:6px 2px; }"
+                "QPushButton { background:#1B1F24; color:#F59E0B; border:1px solid #36404E; font-weight:700; padding:6px 0px; }"
                 "QPushButton:hover { border-color:#06B6D4; background:#262C34; }"
             )
             self.kiosk_edge_toggle_btn.clicked.connect(
                 lambda: self.toggle_panel_btn.setChecked(not self.toggle_panel_btn.isChecked())
             )
-            body_hbox.addWidget(self.kiosk_edge_toggle_btn)
+            body_hbox.addWidget(self.kiosk_edge_toggle_btn, 0)
 
-        body_hbox.addWidget(self.control_panel)
+        body_hbox.addWidget(self.control_panel, 0)
         main_vbox.addLayout(body_hbox, 1)
 
         if self._kiosk_mode:
@@ -429,7 +430,13 @@ class MainWindow(QMainWindow):
         if initial:
             if self._demo_forced:
                 self.cfg.camera.microscope_index = DEMO_MICROSCOPE_INDEX
+                self.cfg.camera.microscope_device_name = ""
+                self.cfg.camera.microscope_device_path = ""
+                self.cfg.camera.microscope_vid_pid = ""
                 self.cfg.camera.thermal_index = DEMO_THERMAL_INDEX
+                self.cfg.camera.thermal_device_name = ""
+                self.cfg.camera.thermal_device_path = ""
+                self.cfg.camera.thermal_vid_pid = ""
             else:
                 micro_dev = resolve_camera_device(
                     devices,
@@ -504,6 +511,7 @@ class MainWindow(QMainWindow):
             device_path=self.cfg.camera.microscope_device_path,
             vid_pid=self.cfg.camera.microscope_vid_pid,
             kiosk_strict=self._kiosk_mode and not self._demo_forced,
+            exclude_indices={t_idx} if t_idx >= 0 else set(),
         )
         self.thermal_thread.configure(
             t_idx,
@@ -511,6 +519,7 @@ class MainWindow(QMainWindow):
             device_path=self.cfg.camera.thermal_device_path,
             vid_pid=self.cfg.camera.thermal_vid_pid,
             kiosk_strict=self._kiosk_mode and not self._demo_forced,
+            exclude_indices={m_idx} if m_idx >= 0 else set(),
         )
         self._push_state_to_compositor()
 
@@ -524,7 +533,11 @@ class MainWindow(QMainWindow):
         self.cfg.camera.microscope_fps = fps
         if m_dev is not None:
             self.cfg.camera.microscope_name = m_dev.name
-            if not m_dev.is_demo:
+            if m_dev.is_demo or micro_idx == DEMO_MICROSCOPE_INDEX:
+                self.cfg.camera.microscope_device_name = ""
+                self.cfg.camera.microscope_device_path = ""
+                self.cfg.camera.microscope_vid_pid = ""
+            else:
                 self.cfg.camera.microscope_device_name = m_dev.raw_name or m_dev.name
                 self.cfg.camera.microscope_device_path = m_dev.device_path
                 self.cfg.camera.microscope_vid_pid = m_dev.vid_pid
@@ -532,7 +545,11 @@ class MainWindow(QMainWindow):
         self.cfg.camera.thermal_index = thermal_idx
         if t_dev is not None:
             self.cfg.camera.thermal_name = t_dev.name
-            if not t_dev.is_demo:
+            if t_dev.is_demo or thermal_idx == DEMO_THERMAL_INDEX:
+                self.cfg.camera.thermal_device_name = ""
+                self.cfg.camera.thermal_device_path = ""
+                self.cfg.camera.thermal_vid_pid = ""
+            else:
                 self.cfg.camera.thermal_device_name = t_dev.raw_name or t_dev.name
                 self.cfg.camera.thermal_device_path = t_dev.device_path
                 self.cfg.camera.thermal_vid_pid = t_dev.vid_pid
@@ -548,6 +565,7 @@ class MainWindow(QMainWindow):
             device_path=self.cfg.camera.microscope_device_path,
             vid_pid=self.cfg.camera.microscope_vid_pid,
             kiosk_strict=self._kiosk_mode and not self._demo_forced,
+            exclude_indices={thermal_idx} if thermal_idx >= 0 else set(),
         )
         self.thermal_thread.configure(
             thermal_idx,
@@ -555,22 +573,29 @@ class MainWindow(QMainWindow):
             device_path=self.cfg.camera.thermal_device_path,
             vid_pid=self.cfg.camera.thermal_vid_pid,
             kiosk_strict=self._kiosk_mode and not self._demo_forced,
+            exclude_indices={micro_idx} if micro_idx >= 0 else set(),
         )
 
     def _on_micro_device_rebound(self, dev: CameraDevice) -> None:
+        if self.cfg.camera.microscope_index == DEMO_MICROSCOPE_INDEX:
+            return
         self.cfg.camera.microscope_index = dev.index
         self.cfg.camera.microscope_name = dev.name
         self.cfg.camera.microscope_device_name = dev.raw_name or dev.name
         self.cfg.camera.microscope_device_path = dev.device_path
         self.cfg.camera.microscope_vid_pid = dev.vid_pid
+        self.thermal_thread.set_exclude_indices({dev.index} if dev.index >= 0 else set())
         self.cfg_mgr.save()
 
     def _on_thermal_device_rebound(self, dev: CameraDevice) -> None:
+        if self.cfg.camera.thermal_index == DEMO_THERMAL_INDEX:
+            return
         self.cfg.camera.thermal_index = dev.index
         self.cfg.camera.thermal_name = dev.name
         self.cfg.camera.thermal_device_name = dev.raw_name or dev.name
         self.cfg.camera.thermal_device_path = dev.device_path
         self.cfg.camera.thermal_vid_pid = dev.vid_pid
+        self.micro_thread.set_exclude_indices({dev.index} if dev.index >= 0 else set())
         self.cfg_mgr.save()
 
     def _on_kiosk_pref_changed(self, enabled: bool) -> None:
@@ -1062,6 +1087,7 @@ class MainWindow(QMainWindow):
         if ans == QMessageBox.StandardButton.Yes:
             self._force_quit = True
             self.close()
+            QApplication.quit()
 
     def _restart_application(self) -> None:
         self._force_quit = True
@@ -1100,6 +1126,7 @@ class MainWindow(QMainWindow):
             self._force_quit = True
             self.close()
             QApplication.quit()
+            QApplication.quit()
 
     def _shutdown_threads(self) -> None:
         self._stop_recording()
@@ -1122,3 +1149,5 @@ class MainWindow(QMainWindow):
             return
         self._shutdown_threads()
         event.accept()
+        if self._force_quit and self._enable_tray:
+            QApplication.quit()
