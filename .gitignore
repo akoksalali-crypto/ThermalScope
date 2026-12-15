@@ -1,0 +1,14 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.spec
+captures/
+reports/
+config.json
+.pytest_cache/
+.vscode/
+*.log

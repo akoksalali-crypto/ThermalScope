@@ -1,0 +1,844 @@
+"""High-FPS Smart-ROI thermal-optical compositor engine and worker thread."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from functools import lru_cache
+import threading
+import time
+from typing import Optional
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+from PySide6.QtCore import QThread, Signal
+from PySide6.QtGui import QImage
+
+from core.calibration import MetricRuler, ThermalAligner
+from core.config_manager import AlignmentProfile, RulerProfile
+from core.thermal_parser import ThermalFrame, ThermalParser
+from utils.paths import resource_path
+
+
+class DisplayMode(str, Enum):
+    SPLIT_SCREEN = "SPLIT_SCREEN"
+    OVERLAY = "OVERLAY"
+    PIP = "PIP"
+    MICROSCOPE_ONLY = "MICROSCOPE_ONLY"
+    SPLIT_FREEZE = "SPLIT_FREEZE"
+
+
+@dataclass
+class CompositeState:
+    display_mode: DisplayMode = DisplayMode.OVERLAY
+    digital_zoom: float = 1.0
+    pan_norm_x: float = 0.5
+    pan_norm_y: float = 0.5
+    pip_rect_norm: list[float] = field(default_factory=lambda: [0.66, 0.62, 0.31, 0.34])
+
+    opacity: float = 0.55
+    palette: str = "Ironbow"
+    emissivity: float = 0.95
+    ambient_c: float = 24.0
+    offset_c: float = 0.0
+    alarm_enabled: bool = True
+    alarm_threshold_c: float = 65.0
+    hotspot_enabled: bool = True
+    isotherm_enabled: bool = False
+    isotherm_threshold_c: float = 45.0
+    msx_enabled: bool = False
+    msx_strength: float = 0.35
+
+    grid_enabled: bool = False
+    grid_spacing_mm: float = 1.0
+
+    # Normalized [0..1] canvas coordinates for interactive annotations
+    roi_norm: Optional[tuple[float, float, float, float]] = None
+    lines_norm: list[tuple[tuple[float, float], tuple[float, float]]] = field(
+        default_factory=list
+    )
+    rects_norm: list[tuple[tuple[float, float], tuple[float, float]]] = field(
+        default_factory=list
+    )
+    calibration_line_norm: Optional[tuple[tuple[float, float], tuple[float, float]]] = None
+    show_homography_handles: bool = False
+
+    alignment: AlignmentProfile = field(default_factory=AlignmentProfile)
+    ruler: RulerProfile = field(default_factory=RulerProfile)
+    micro_disconnected_msg: str = ""
+    thermal_disconnected_msg: str = ""
+
+
+@dataclass
+class CompositeMeta:
+    canvas_w: int
+    canvas_h: int
+    display_mode: DisplayMode
+    micro_src_w: int
+    micro_src_h: int
+    digital_zoom: float
+    raw_radiometric: bool
+    is_delta: bool
+    min_c: Optional[float]
+    max_c: Optional[float]
+    roi_stats: Optional[dict[str, float]]
+    alarm_active: bool
+    pip_rect_px: Optional[tuple[int, int, int, int]]
+    homography_handles_px: list[tuple[int, int]]
+    temp_map_canvas: Optional[np.ndarray]
+    composed_bgr: np.ndarray
+
+
+@lru_cache(maxsize=16)
+def _render_waiting_panel(w: int, h: int, title: str, subtitle: str) -> np.ndarray:
+    """Render a cached dark UTF-8 waiting/reconnect panel as BGR ndarray."""
+    cw = max(160, int(w))
+    ch = max(120, int(h))
+    img = Image.new("RGB", (cw, ch), (18, 20, 23))
+    draw = ImageDraw.Draw(img)
+
+    box_w = min(cw - 24, 520)
+    box_h = min(ch - 20, 120)
+    bx0 = (cw - box_w) // 2
+    by0 = (ch - box_h) // 2
+    draw.rounded_rectangle(
+        [bx0, by0, bx0 + box_w, by0 + box_h],
+        radius=10,
+        fill=(27, 31, 36),
+        outline=(245, 158, 11),
+        width=2,
+    )
+
+    try:
+        font_bold = ImageFont.truetype(str(resource_path("assets/fonts/DejaVuSans-Bold.ttf")), 16)
+        font_reg = ImageFont.truetype(str(resource_path("assets/fonts/DejaVuSans.ttf")), 13)
+    except Exception:
+        font_bold = ImageFont.load_default()
+        font_reg = ImageFont.load_default()
+
+    draw.text((cw // 2, by0 + box_h * 0.34), title, fill=(245, 158, 11), font=font_bold, anchor="mm")
+    draw.text((cw // 2, by0 + box_h * 0.68), subtitle, fill=(226, 232, 240), font=font_reg, anchor="mm")
+    rgb = np.asarray(img, dtype=np.uint8)
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+@lru_cache(maxsize=8)
+def _render_utf8_badge(text: str, bg_rgb: tuple[int, int, int], fg_rgb: tuple[int, int, int]) -> np.ndarray:
+    """Render a crisp UTF-8 status badge as BGR ndarray."""
+    try:
+        font = ImageFont.truetype(str(resource_path("assets/fonts/DejaVuSans-Bold.ttf")), 13)
+    except Exception:
+        font = ImageFont.load_default()
+    dummy = Image.new("RGB", (10, 10))
+    d0 = ImageDraw.Draw(dummy)
+    bbox = d0.textbbox((0, 0), text, font=font)
+    tw = max(10, bbox[2] - bbox[0]) + 20
+    th = max(14, bbox[3] - bbox[1]) + 12
+    img = Image.new("RGB", (tw, th), bg_rgb)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([0, 0, tw - 1, th - 1], outline=(245, 158, 11), width=1)
+    draw.text((tw // 2, th // 2), text, fill=fg_rgb, font=font, anchor="mm")
+    return cv2.cvtColor(np.asarray(img, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+
+
+def _draw_pill_label(
+    img: np.ndarray,
+    text: str,
+    org: tuple[int, int],
+    bg_color: tuple[int, int, int],
+    fg_color: tuple[int, int, int] = (255, 255, 255),
+    font_scale: float = 0.5,
+) -> None:
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    thickness = 1
+    (tw, th), baseline = cv2.getTextSize(text, font, font_scale, thickness)
+    h, w = img.shape[:2]
+    px = max(4, min(org[0], w - tw - 12))
+    py = max(th + 8, min(org[1], h - 6))
+    cv2.rectangle(
+        img,
+        (px - 4, py - th - 5),
+        (px + tw + 5, py + baseline + 3),
+        bg_color,
+        -1,
+    )
+    cv2.putText(img, text, (px, py), font, font_scale, fg_color, thickness, cv2.LINE_AA)
+
+
+def _draw_crosshair(
+    img: np.ndarray, x: int, y: int, color: tuple[int, int, int], label: str
+) -> None:
+    size = 9
+    cv2.line(img, (x - size, y), (x + size, y), (0, 0, 0), 3, cv2.LINE_AA)
+    cv2.line(img, (x, y - size), (x, y + size), (0, 0, 0), 3, cv2.LINE_AA)
+    cv2.line(img, (x - size, y), (x + size, y), color, 1, cv2.LINE_AA)
+    cv2.line(img, (x, y - size), (x, y + size), color, 1, cv2.LINE_AA)
+    _draw_pill_label(img, label, (x + 12, y - 6), bg_color=color)
+
+
+def _extract_msx_edges(bgr: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+    edges = cv2.Canny(blurred, 45, 130)
+    return edges
+
+
+def _fit_aspect_crop(
+    src_bgr: np.ndarray, target_w: int, target_h: int
+) -> np.ndarray:
+    """Letterbox/fit src_bgr into target_w x target_h preserving aspect ratio."""
+    sh, sw = src_bgr.shape[:2]
+    scale = min(target_w / float(sw), target_h / float(sh))
+    nw = max(1, int(round(sw * scale)))
+    nh = max(1, int(round(sh * scale)))
+    resized = cv2.resize(src_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+    out = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+    ox = (target_w - nw) // 2
+    oy = (target_h - nh) // 2
+    out[oy : oy + nh, ox : ox + nw] = resized
+    return out
+
+
+class CompositorEngine:
+    """Stateless high-speed thermal-optical compositor with Smart 4K ROI zooming."""
+
+    @staticmethod
+    def _crop_and_resize_microscope(
+        micro_bgr: np.ndarray,
+        zoom: float,
+        pan_nx: float,
+        pan_ny: float,
+        dst_w: int,
+        dst_h: int,
+    ) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+        src_h, src_w = micro_bgr.shape[:2]
+        z = max(1.0, min(8.0, float(zoom)))
+        cw = max(32, int(round(src_w / z)))
+        ch = max(18, int(round(src_h / z)))
+
+        cx = float(np.clip(pan_nx, 0.0, 1.0)) * src_w
+        cy = float(np.clip(pan_ny, 0.0, 1.0)) * src_h
+        x0 = int(round(np.clip(cx - cw * 0.5, 0, src_w - cw)))
+        y0 = int(round(np.clip(cy - ch * 0.5, 0, src_h - ch)))
+
+        crop = micro_bgr[y0 : y0 + ch, x0 : x0 + cw]
+        interp = cv2.INTER_LINEAR if z > 1.5 else cv2.INTER_AREA
+        view = cv2.resize(crop, (dst_w, dst_h), interpolation=interp)
+        return view, (x0, y0, cw, ch)
+
+    @staticmethod
+    def _compose_view_alignment_matrix(
+        th_w: int,
+        th_h: int,
+        src_w: int,
+        src_h: int,
+        crop_rect: tuple[int, int, int, int],
+        dst_w: int,
+        dst_h: int,
+        profile: AlignmentProfile,
+    ) -> np.ndarray:
+        """Combine thermal->full_microscope matrix with crop->viewport matrix."""
+        m_full = ThermalAligner.compute_transform_matrix(
+            th_w, th_h, src_w, src_h, profile
+        )
+        x0, y0, cw, ch = crop_rect
+        sx = dst_w / float(cw)
+        sy = dst_h / float(ch)
+        m_crop = np.array(
+            [
+                [sx, 0.0, -x0 * sx],
+                [0.0, sy, -y0 * sy],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        return m_crop @ m_full
+
+    @classmethod
+    def compose(
+        cls,
+        micro_bgr: Optional[np.ndarray],
+        raw_thermal: Optional[np.ndarray],
+        state: CompositeState,
+        canvas_size: tuple[int, int],
+        frozen_ref_bgr: Optional[np.ndarray] = None,
+        baseline_temp_c: Optional[np.ndarray] = None,
+    ) -> CompositeMeta:
+        cw_out = max(320, int(canvas_size[0]))
+        ch_out = max(240, int(canvas_size[1]))
+
+        micro_missing = micro_bgr is None or micro_bgr.size == 0
+        if micro_missing:
+            if state.micro_disconnected_msg:
+                micro_bgr = _render_waiting_panel(
+                    cw_out,
+                    ch_out,
+                    "4K MİKROSKOP BAĞLANTISI YOK",
+                    state.micro_disconnected_msg,
+                )
+            else:
+                micro_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        src_h, src_w = micro_bgr.shape[:2]
+
+        # Parse thermal frame
+        th_frame: Optional[ThermalFrame] = None
+        th_colored: Optional[np.ndarray] = None
+        th_iso_alpha: Optional[np.ndarray] = None
+
+        if raw_thermal is not None and raw_thermal.size > 0:
+            th_frame = ThermalParser.parse_frame(
+                raw_thermal,
+                emissivity=state.emissivity,
+                ambient_c=state.ambient_c,
+                offset_c=state.offset_c,
+                baseline_temp_c=baseline_temp_c,
+            )
+            th_colored, th_iso_alpha = ThermalParser.render_colormap(
+                th_frame.temp_c,
+                th_frame.preview_bgr,
+                palette_name=state.palette,
+                isotherm_enabled=state.isotherm_enabled,
+                isotherm_threshold_c=state.isotherm_threshold_c,
+            )
+
+        canvas = np.zeros((ch_out, cw_out, 3), dtype=np.uint8)
+        temp_canvas: Optional[np.ndarray] = None
+        pip_rect_px: Optional[tuple[int, int, int, int]] = None
+        homography_handles_px: list[tuple[int, int]] = []
+        ruler_ref_w = cw_out
+
+        mode = state.display_mode
+
+        if mode == DisplayMode.MICROSCOPE_ONLY:
+            canvas, _ = cls._crop_and_resize_microscope(
+                micro_bgr, state.digital_zoom, state.pan_norm_x, state.pan_norm_y, cw_out, ch_out
+            )
+
+        elif mode == DisplayMode.SPLIT_FREEZE:
+            half_w = cw_out // 2
+            right_w = cw_out - half_w
+            ref_src = frozen_ref_bgr if frozen_ref_bgr is not None else micro_bgr
+            left_view, _ = cls._crop_and_resize_microscope(
+                ref_src, state.digital_zoom, state.pan_norm_x, state.pan_norm_y, half_w, ch_out
+            )
+            right_view, _ = cls._crop_and_resize_microscope(
+                micro_bgr, state.digital_zoom, state.pan_norm_x, state.pan_norm_y, right_w, ch_out
+            )
+            canvas[:, :half_w] = left_view
+            canvas[:, half_w:] = right_view
+            cv2.line(canvas, (half_w, 0), (half_w, ch_out), (245, 158, 11), 2)
+            _draw_pill_label(
+                canvas,
+                "REFERANS (DONDURULDU)" if frozen_ref_bgr is not None else "REFERANS YOK",
+                (14, 28),
+                (38, 44, 52),
+                (245, 190, 80),
+            )
+            _draw_pill_label(canvas, "CANLI KART", (half_w + 14, 28), (20, 90, 45))
+            ruler_ref_w = half_w
+
+        elif mode == DisplayMode.SPLIT_SCREEN:
+            half_w = cw_out // 2
+            right_w = cw_out - half_w
+            left_view, crop_rect = cls._crop_and_resize_microscope(
+                micro_bgr, state.digital_zoom, state.pan_norm_x, state.pan_norm_y, half_w, ch_out
+            )
+            canvas[:, :half_w] = left_view
+            ruler_ref_w = half_w
+
+            if th_colored is not None and th_frame is not None:
+                th_h, th_w = th_colored.shape[:2]
+                scale = min(right_w / float(th_w), ch_out / float(th_h))
+                nw = max(1, int(round(th_w * scale)))
+                nh = max(1, int(round(th_h * scale)))
+                ox = half_w + (right_w - nw) // 2
+                oy = (ch_out - nh) // 2
+
+                th_res = cv2.resize(th_colored, (nw, nh), interpolation=cv2.INTER_LINEAR)
+                if state.msx_enabled:
+                    edges = _extract_msx_edges(cv2.resize(left_view, (nw, nh)))
+                    edge_mask = edges > 0
+                    th_res[edge_mask] = np.clip(
+                        th_res[edge_mask].astype(np.int16)
+                        + int(180 * state.msx_strength),
+                        0,
+                        255,
+                    ).astype(np.uint8)
+                canvas[oy : oy + nh, ox : ox + nw] = th_res
+
+                if th_frame.temp_c is not None:
+                    temp_canvas = np.full((ch_out, cw_out), np.nan, dtype=np.float32)
+                    temp_res = cv2.resize(
+                        th_frame.temp_c, (nw, nh), interpolation=cv2.INTER_NEAREST
+                    )
+                    temp_canvas[oy : oy + nh, ox : ox + nw] = temp_res
+            elif state.thermal_disconnected_msg:
+                canvas[:, half_w:] = _render_waiting_panel(
+                    right_w,
+                    ch_out,
+                    "TERMAL KAMERA (P2 PRO)",
+                    state.thermal_disconnected_msg,
+                )
+
+            cv2.line(canvas, (half_w, 0), (half_w, ch_out), (55, 65, 81), 2)
+            _draw_pill_label(canvas, "4K MİKROSKOP", (14, 28), (30, 35, 42))
+            _draw_pill_label(canvas, "TERMAL P2 PRO", (half_w + 14, 28), (30, 35, 42))
+
+        elif mode == DisplayMode.PIP:
+            canvas, _ = cls._crop_and_resize_microscope(
+                micro_bgr, state.digital_zoom, state.pan_norm_x, state.pan_norm_y, cw_out, ch_out
+            )
+            rx, ry, rw, rh = state.pip_rect_norm
+            pw = max(120, min(cw_out - 20, int(round(rw * cw_out))))
+            ph = max(90, min(ch_out - 20, int(round(rh * ch_out))))
+            px = max(8, min(cw_out - pw - 8, int(round(rx * cw_out))))
+            py = max(8, min(ch_out - ph - 8, int(round(ry * ch_out))))
+            pip_rect_px = (px, py, pw, ph)
+
+            if th_colored is not None and th_frame is not None:
+                th_pip = cv2.resize(th_colored, (pw, ph), interpolation=cv2.INTER_LINEAR)
+                if state.msx_enabled:
+                    micro_roi = canvas[py : py + ph, px : px + pw]
+                    edges = _extract_msx_edges(micro_roi)
+                    em = edges > 0
+                    th_pip[em] = np.clip(
+                        th_pip[em].astype(np.int16) + int(180 * state.msx_strength),
+                        0,
+                        255,
+                    ).astype(np.uint8)
+                canvas[py : py + ph, px : px + pw] = th_pip
+
+                if th_frame.temp_c is not None:
+                    temp_canvas = np.full((ch_out, cw_out), np.nan, dtype=np.float32)
+                    temp_canvas[py : py + ph, px : px + pw] = cv2.resize(
+                        th_frame.temp_c, (pw, ph), interpolation=cv2.INTER_NEAREST
+                    )
+            elif state.thermal_disconnected_msg:
+                canvas[py : py + ph, px : px + pw] = _render_waiting_panel(
+                    pw, ph, "TERMAL P2 PRO", state.thermal_disconnected_msg
+                )
+
+            cv2.rectangle(canvas, (px, py), (px + pw, py + ph), (6, 182, 212), 2)
+            # Resize grip indicator at bottom-right
+            cv2.rectangle(
+                canvas, (px + pw - 12, py + ph - 12), (px + pw, py + ph), (245, 158, 11), -1
+            )
+
+        else:  # DisplayMode.OVERLAY
+            micro_view, crop_rect = cls._crop_and_resize_microscope(
+                micro_bgr, state.digital_zoom, state.pan_norm_x, state.pan_norm_y, cw_out, ch_out
+            )
+            canvas = micro_view
+
+            if th_colored is not None and th_frame is not None:
+                th_h, th_w = th_colored.shape[:2]
+                mat = cls._compose_view_alignment_matrix(
+                    th_w, th_h, src_w, src_h, crop_rect, cw_out, ch_out, state.alignment
+                )
+
+                warped_th = cv2.warpPerspective(
+                    th_colored,
+                    mat,
+                    (cw_out, ch_out),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=(0, 0, 0),
+                )
+
+                if state.msx_enabled:
+                    edges = _extract_msx_edges(canvas)
+                    em = edges > 0
+                    warped_th[em] = np.clip(
+                        warped_th[em].astype(np.int16) + int(180 * state.msx_strength),
+                        0,
+                        255,
+                    ).astype(np.uint8)
+
+                if th_frame.temp_c is not None:
+                    temp_canvas = cv2.warpPerspective(
+                        th_frame.temp_c.astype(np.float32),
+                        mat,
+                        (cw_out, ch_out),
+                        flags=cv2.INTER_NEAREST,
+                        borderMode=cv2.BORDER_CONSTANT,
+                        borderValue=float("nan"),
+                    )
+
+                valid_mask = (
+                    ~np.isnan(temp_canvas)
+                    if temp_canvas is not None
+                    else cv2.warpPerspective(
+                        np.ones((th_h, th_w), dtype=np.uint8) * 255,
+                        mat,
+                        (cw_out, ch_out),
+                        flags=cv2.INTER_NEAREST,
+                    )
+                    > 0
+                )
+
+                opacity = float(np.clip(state.opacity, 0.0, 1.0))
+                if state.isotherm_enabled and th_iso_alpha is not None:
+                    warped_iso = cv2.warpPerspective(
+                        th_iso_alpha,
+                        mat,
+                        (cw_out, ch_out),
+                        flags=cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_CONSTANT,
+                        borderValue=0.0,
+                    )
+                    alpha_2d = np.where(valid_mask, warped_iso * opacity, 0.0).astype(
+                        np.float32
+                    )
+                    alpha_3d = alpha_2d[:, :, None]
+                    canvas = (
+                        canvas.astype(np.float32) * (1.0 - alpha_3d)
+                        + warped_th.astype(np.float32) * alpha_3d
+                    ).astype(np.uint8)
+                elif opacity > 0.005:
+                    # Fast blend only inside valid thermal mask
+                    blended = cv2.addWeighted(
+                        canvas, 1.0 - opacity, warped_th, opacity, 0.0
+                    )
+                    canvas = np.where(valid_mask[:, :, None], blended, canvas)
+
+                if state.show_homography_handles:
+                    x0, y0, c_w, c_h = crop_rect
+                    sx = cw_out / float(c_w)
+                    sy = ch_out / float(c_h)
+                    for idx, pt_norm in enumerate(state.alignment.homography_dst_norm):
+                        hx = int(round((pt_norm[0] * src_w - x0) * sx))
+                        hy = int(round((pt_norm[1] * src_h - y0) * sy))
+                        homography_handles_px.append((hx, hy))
+                    if len(homography_handles_px) == 4:
+                        pts_arr = np.array(homography_handles_px, dtype=np.int32)
+                        cv2.polylines(canvas, [pts_arr], True, (6, 182, 212), 2, cv2.LINE_AA)
+                        for idx, (hx, hy) in enumerate(homography_handles_px):
+                            cv2.circle(canvas, (hx, hy), 9, (245, 158, 11), -1)
+                            cv2.circle(canvas, (hx, hy), 9, (255, 255, 255), 2)
+                            cv2.putText(
+                                canvas,
+                                str(idx + 1),
+                                (hx - 4, hy + 4),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.45,
+                                (15, 18, 22),
+                                2,
+                            )
+            elif state.thermal_disconnected_msg:
+                badge = _render_utf8_badge(
+                    f"Termal P2 Pro: {state.thermal_disconnected_msg}",
+                    (30, 35, 42),
+                    (245, 190, 80),
+                )
+                bh, bw = badge.shape[:2]
+                if cw_out > bw + 24 and ch_out > bh + 24:
+                    canvas[14 : 14 + bh, cw_out - bw - 14 : cw_out - 14] = badge
+
+        # Metric Grid Overlay (F10)
+        if state.grid_enabled:
+            spacing_px = MetricRuler.grid_spacing_px(
+                state.grid_spacing_mm, state.ruler, ruler_ref_w, state.digital_zoom
+            )
+            if spacing_px >= 6.0:
+                grid_layer = canvas.copy()
+                gx = spacing_px
+                while gx < cw_out:
+                    ix = int(round(gx))
+                    cv2.line(grid_layer, (ix, 0), (ix, ch_out), (80, 220, 235), 1)
+                    gx += spacing_px
+                gy = spacing_px
+                while gy < ch_out:
+                    iy = int(round(gy))
+                    cv2.line(grid_layer, (0, iy), (cw_out, iy), (80, 220, 235), 1)
+                    gy += spacing_px
+                canvas = cv2.addWeighted(canvas, 0.78, grid_layer, 0.22, 0.0)
+                _draw_pill_label(
+                    canvas,
+                    f"Izgara: {state.grid_spacing_mm:.1f} mm",
+                    (14, ch_out - 16),
+                    (20, 50, 60),
+                    (160, 240, 255),
+                )
+
+        # Metric Lines & Rectangles
+        for p1n, p2n in state.lines_norm:
+            p1 = (int(round(p1n[0] * cw_out)), int(round(p1n[1] * ch_out)))
+            p2 = (int(round(p2n[0] * cw_out)), int(round(p2n[1] * ch_out)))
+            res = MetricRuler.measure_line(p1, p2, state.ruler, ruler_ref_w, state.digital_zoom)
+            cv2.line(canvas, p1, p2, (245, 158, 11), 2, cv2.LINE_AA)
+            cv2.circle(canvas, p1, 4, (255, 255, 255), -1)
+            cv2.circle(canvas, p2, 4, (255, 255, 255), -1)
+            mid = ((p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2 - 8)
+            _draw_pill_label(
+                canvas,
+                f"{res['mm']:.2f} mm ({res['mil']:.1f} mil)",
+                mid,
+                (140, 82, 8),
+            )
+
+        for p1n, p2n in state.rects_norm:
+            p1 = (int(round(p1n[0] * cw_out)), int(round(p1n[1] * ch_out)))
+            p2 = (int(round(p2n[0] * cw_out)), int(round(p2n[1] * ch_out)))
+            res = MetricRuler.measure_rect(p1, p2, state.ruler, ruler_ref_w, state.digital_zoom)
+            cv2.rectangle(canvas, p1, p2, (6, 182, 212), 2, cv2.LINE_AA)
+            top_left = (min(p1[0], p2[0]), max(18, min(p1[1], p2[1]) - 6))
+            _draw_pill_label(
+                canvas,
+                f"{res['w_mm']:.2f}x{res['h_mm']:.2f} mm ({res['area_mm2']:.2f} mm2)",
+                top_left,
+                (14, 116, 144),
+            )
+
+        if state.calibration_line_norm is not None:
+            p1n, p2n = state.calibration_line_norm
+            p1 = (int(round(p1n[0] * cw_out)), int(round(p1n[1] * ch_out)))
+            p2 = (int(round(p2n[0] * cw_out)), int(round(p2n[1] * ch_out)))
+            cv2.line(canvas, p1, p2, (34, 197, 94), 2, cv2.LINE_AA)
+            cv2.circle(canvas, p1, 5, (34, 197, 94), -1)
+            cv2.circle(canvas, p2, 5, (34, 197, 94), -1)
+
+        # Temperature telemetry (Min / Max / Hotspots / ROI / Alarm)
+        min_c: Optional[float] = None
+        max_c: Optional[float] = None
+        roi_stats: Optional[dict[str, float]] = None
+        is_delta = bool(th_frame.is_delta) if th_frame is not None else False
+        raw_rad = bool(th_frame.raw_radiometric) if th_frame is not None else False
+        unit = "dT" if is_delta else "C"
+
+        if temp_canvas is not None and not np.all(np.isnan(temp_canvas)):
+            min_c = float(np.nanmin(temp_canvas))
+            max_c = float(np.nanmax(temp_canvas))
+
+            if state.hotspot_enabled:
+                # Find max/min pixel coordinates safely ignoring NaNs
+                filled_max = np.where(np.isnan(temp_canvas), -1e9, temp_canvas)
+                max_idx = int(np.argmax(filled_max))
+                my, mx = divmod(max_idx, cw_out)
+
+                filled_min = np.where(np.isnan(temp_canvas), 1e9, temp_canvas)
+                min_idx = int(np.argmin(filled_min))
+                ny, nx = divmod(min_idx, cw_out)
+
+                _draw_crosshair(
+                    canvas, mx, my, (42, 42, 235), f"MAX {max_c:.1f} {unit}"
+                )
+                _draw_crosshair(
+                    canvas, nx, ny, (225, 130, 30), f"MIN {min_c:.1f} {unit}"
+                )
+
+            if state.roi_norm is not None:
+                rx0, ry0, rx1, ry1 = state.roi_norm
+                px0, py0 = int(round(rx0 * cw_out)), int(round(ry0 * ch_out))
+                px1, py1 = int(round(rx1 * cw_out)), int(round(ry1 * ch_out))
+                roi_stats = ThermalParser.compute_roi_stats(
+                    temp_canvas, px0, py0, px1, py1
+                )
+                cv2.rectangle(canvas, (px0, py0), (px1, py1), (250, 204, 21), 2)
+                if roi_stats is not None:
+                    lbl = (
+                        f"ROI Min:{roi_stats['min_c']:.1f} "
+                        f"Ort:{roi_stats['avg_c']:.1f} "
+                        f"Max:{roi_stats['max_c']:.1f} {unit}"
+                    )
+                    _draw_pill_label(
+                        canvas,
+                        lbl,
+                        (min(px0, px1), max(22, min(py0, py1) - 8)),
+                        (30, 35, 42),
+                        (250, 204, 21),
+                    )
+        elif th_frame is not None and th_frame.temp_c is not None:
+            min_c = th_frame.min_c
+            max_c = th_frame.max_c
+
+        # Alarm Border
+        alarm_active = bool(
+            state.alarm_enabled
+            and max_c is not None
+            and not is_delta
+            and max_c >= state.alarm_threshold_c
+        )
+        if alarm_active:
+            cv2.rectangle(canvas, (2, 2), (cw_out - 3, ch_out - 3), (45, 45, 240), 5)
+            _draw_pill_label(
+                canvas,
+                f"SICAKLIK ALARMI! {max_c:.1f} C >= {state.alarm_threshold_c:.1f} C",
+                (cw_out // 2 - 140, 28),
+                (35, 35, 210),
+                (255, 255, 255),
+                0.58,
+            )
+
+        return CompositeMeta(
+            canvas_w=cw_out,
+            canvas_h=ch_out,
+            display_mode=mode,
+            micro_src_w=src_w,
+            micro_src_h=src_h,
+            digital_zoom=state.digital_zoom,
+            raw_radiometric=raw_rad,
+            is_delta=is_delta,
+            min_c=min_c,
+            max_c=max_c,
+            roi_stats=roi_stats,
+            alarm_active=alarm_active,
+            pip_rect_px=pip_rect_px,
+            homography_handles_px=homography_handles_px,
+            temp_map_canvas=temp_canvas,
+            composed_bgr=canvas,
+        )
+
+
+class CompositorThread(QThread):
+    """Pulls latest microscope & thermal frames and emits ready-to-paint QImages."""
+
+    frame_composed = Signal(QImage, object)  # QImage (RGB888), CompositeMeta
+
+    def __init__(self, micro_thread, thermal_thread, parent=None) -> None:
+        super().__init__(parent)
+        self._micro = micro_thread
+        self._thermal = thermal_thread
+        self._lock = threading.Lock()
+        self._running = True
+        self._sleeping = False
+        self._frozen = False
+        self._canvas_size = (1280, 720)
+        self._state = CompositeState()
+        self._frozen_micro_bgr: Optional[np.ndarray] = None
+        self._frozen_raw_thermal: Optional[np.ndarray] = None
+        self._frozen_ref_board_bgr: Optional[np.ndarray] = None
+        self._baseline_temp_c: Optional[np.ndarray] = None
+        self._latest_meta: Optional[CompositeMeta] = None
+
+    def set_canvas_size(self, w: int, h: int) -> None:
+        with self._lock:
+            self._canvas_size = (max(320, int(w)), max(240, int(h)))
+
+    def update_state(self, state: CompositeState) -> None:
+        with self._lock:
+            self._state = state
+
+    def set_sleeping(self, sleeping: bool) -> None:
+        with self._lock:
+            self._sleeping = bool(sleeping)
+
+    def set_frozen(self, frozen: bool) -> None:
+        with self._lock:
+            self._frozen = bool(frozen)
+            if frozen:
+                m, _, _ = self._micro.get_latest_frame()
+                t, _ = self._thermal.get_latest_raw()
+                self._frozen_micro_bgr = m.copy() if m is not None else None
+                self._frozen_raw_thermal = t.copy() if t is not None else None
+
+    def capture_split_freeze_reference(self) -> bool:
+        m, _, _ = self._micro.get_latest_frame()
+        if m is None:
+            return False
+        with self._lock:
+            self._frozen_ref_board_bgr = m.copy()
+        return True
+
+    def capture_delta_baseline(self) -> bool:
+        raw, _ = self._thermal.get_latest_raw()
+        if raw is None:
+            return False
+        with self._lock:
+            st = self._state
+        parsed = ThermalParser.parse_frame(
+            raw,
+            emissivity=st.emissivity,
+            ambient_c=st.ambient_c,
+            offset_c=st.offset_c,
+        )
+        if parsed.temp_c is None:
+            return False
+        with self._lock:
+            self._baseline_temp_c = parsed.temp_c.copy()
+        return True
+
+    def clear_delta_baseline(self) -> None:
+        with self._lock:
+            self._baseline_temp_c = None
+
+    def get_latest_meta(self) -> Optional[CompositeMeta]:
+        with self._lock:
+            return self._latest_meta
+
+    def render_full_res_snapshot(self) -> Optional[CompositeMeta]:
+        """Render a high-resolution snapshot using current microscope source resolution."""
+        m, _, _ = self._micro.get_latest_frame()
+        t, _ = self._thermal.get_latest_raw()
+        with self._lock:
+            if self._frozen and self._frozen_micro_bgr is not None:
+                m = self._frozen_micro_bgr
+                t = self._frozen_raw_thermal
+            st = self._state
+            ref = self._frozen_ref_board_bgr
+            base = self._baseline_temp_c
+        if m is None:
+            return None
+        sh, sw = m.shape[:2]
+        # Cap snapshot render width at 1920 for split modes or full source up to 4K
+        target = (sw, sh)
+        return CompositorEngine.compose(m, t, st, target, ref, base)
+
+    def stop(self) -> None:
+        self._running = False
+        self.wait(2500)
+
+    def run(self) -> None:
+        while self._running:
+            t0 = time.perf_counter()
+            with self._lock:
+                sleeping = self._sleeping
+                frozen = self._frozen
+                canvas_size = self._canvas_size
+                state = self._state
+                ref_board = self._frozen_ref_board_bgr
+                baseline = self._baseline_temp_c
+                f_micro = self._frozen_micro_bgr
+                f_therm = self._frozen_raw_thermal
+
+            if sleeping:
+                self.msleep(120)
+                continue
+
+            if frozen and f_micro is not None:
+                micro_bgr = f_micro
+                raw_thermal = f_therm
+                micro_disc = ""
+                therm_disc = ""
+            else:
+                micro_bgr, _, _ = self._micro.get_latest_frame()
+                raw_thermal, _ = self._thermal.get_latest_raw()
+                micro_disc = (
+                    "" if self._micro.is_connected() else self._micro.get_connection_message()
+                )
+                therm_disc = (
+                    "" if self._thermal.is_connected() else self._thermal.get_connection_message()
+                )
+
+            state.micro_disconnected_msg = micro_disc
+            state.thermal_disconnected_msg = therm_disc
+
+            meta = CompositorEngine.compose(
+                micro_bgr,
+                raw_thermal,
+                state,
+                canvas_size,
+                frozen_ref_bgr=ref_board,
+                baseline_temp_c=baseline,
+            )
+            with self._lock:
+                self._latest_meta = meta
+
+            rgb = cv2.cvtColor(meta.composed_bgr, cv2.COLOR_BGR2RGB)
+            h, w, ch = rgb.shape
+            qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+            self.frame_composed.emit(qimg, meta)
+
+            dt = time.perf_counter() - t0
+            sleep_ms = max(4, int(((1.0 / 35.0) - dt) * 1000))
+            self.msleep(sleep_ms)

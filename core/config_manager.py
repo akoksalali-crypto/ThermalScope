@@ -1,0 +1,202 @@
+"""Persistent JSON configuration manager for ThermalScope."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from utils.paths import config_path
+
+RESOLUTION_PRESETS: list[tuple[str, int, int, int]] = [
+    ("3840x2160 @ 30fps (4K)", 3840, 2160, 30),
+    ("1920x1080 @ 60fps (FHD)", 1920, 1080, 60),
+    ("1280x720 @ 60fps (HD)", 1280, 720, 60),
+]
+
+
+@dataclass
+class CameraConfig:
+    microscope_index: int = -101
+    microscope_name: str = "Demo: 4K PCB Mikroskop (Sanal)"
+    microscope_device_name: str = ""
+    microscope_device_path: str = ""
+    microscope_vid_pid: str = ""
+    microscope_width: int = 1920
+    microscope_height: int = 1080
+    microscope_fps: int = 60
+    thermal_index: int = -102
+    thermal_name: str = "Demo: InfiRay P2 Pro Y16 (Sanal)"
+    thermal_device_name: str = ""
+    thermal_device_path: str = ""
+    thermal_vid_pid: str = ""
+
+
+@dataclass
+class ThermalConfig:
+    palette: str = "Ironbow"
+    opacity: float = 0.55
+    emissivity: float = 0.95
+    ambient_c: float = 24.0
+    offset_c: float = 0.0
+    alarm_enabled: bool = True
+    alarm_threshold_c: float = 65.0
+    hotspot_enabled: bool = True
+    isotherm_enabled: bool = False
+    isotherm_threshold_c: float = 45.0
+    msx_enabled: bool = False
+    msx_strength: float = 0.35
+
+
+@dataclass
+class AlignmentProfile:
+    name: str = "Varsayılan"
+    mode: str = "affine"  # "affine" or "homography"
+    offset_x: float = 0.0
+    offset_y: float = 0.0
+    scale: float = 1.0
+    rotation_deg: float = 0.0
+    flip_h: bool = False
+    flip_v: bool = False
+    # Normalized 0..1 destination quad corners [TL, TR, BR, BL] on microscope canvas
+    homography_dst_norm: list[list[float]] = field(
+        default_factory=lambda: [
+            [0.125, 0.0],
+            [0.875, 0.0],
+            [0.875, 1.0],
+            [0.125, 1.0],
+        ]
+    )
+
+
+@dataclass
+class RulerProfile:
+    name: str = "Genel PCB (1x)"
+    px_per_mm: float = 80.0
+    calibrated_width: int = 1920
+    calibrated_height: int = 1080
+    grid_enabled: bool = False
+    grid_spacing_mm: float = 1.0
+
+
+@dataclass
+class ReportDefaults:
+    company_name: str = "ThermalScope Elektronik Lab"
+    technician: str = "Baş Teknisyen"
+    logo_path: str = ""
+
+
+@dataclass
+class AppConfig:
+    kiosk_mode: bool = False
+    display_mode: str = "OVERLAY"
+    pip_rect_norm: list[float] = field(default_factory=lambda: [0.66, 0.62, 0.31, 0.34])
+    active_alignment_profile: str = "Varsayılan"
+    active_ruler_profile: str = "Genel PCB (1x)"
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    thermal: ThermalConfig = field(default_factory=ThermalConfig)
+    alignment_profiles: dict[str, AlignmentProfile] = field(
+        default_factory=lambda: {"Varsayılan": AlignmentProfile(name="Varsayılan")}
+    )
+    ruler_profiles: dict[str, RulerProfile] = field(
+        default_factory=lambda: {
+            "Genel PCB (1x)": RulerProfile(name="Genel PCB (1x)", px_per_mm=80.0),
+            "SMD Yakın (2x)": RulerProfile(name="SMD Yakın (2x)", px_per_mm=160.0),
+        }
+    )
+    report_defaults: ReportDefaults = field(default_factory=ReportDefaults)
+
+    def current_alignment(self) -> AlignmentProfile:
+        if self.active_alignment_profile in self.alignment_profiles:
+            return self.alignment_profiles[self.active_alignment_profile]
+        first = next(iter(self.alignment_profiles.values()))
+        self.active_alignment_profile = first.name
+        return first
+
+    def current_ruler(self) -> RulerProfile:
+        if self.active_ruler_profile in self.ruler_profiles:
+            return self.ruler_profiles[self.active_ruler_profile]
+        first = next(iter(self.ruler_profiles.values()))
+        self.active_ruler_profile = first.name
+        return first
+
+
+def _filter_dataclass(cls: type, data: dict[str, Any]) -> Any:
+    valid = {f for f in cls.__dataclass_fields__}
+    return cls(**{k: v for k, v in data.items() if k in valid})
+
+
+class ConfigManager:
+    """Loads and atomically persists AppConfig to config.json."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path if path is not None else config_path()
+        self.config = AppConfig()
+
+    def load(self) -> AppConfig:
+        if not self.path.exists():
+            self.config = AppConfig()
+            return self.config
+
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            self.config = AppConfig()
+            return self.config
+
+        cfg = AppConfig()
+        cfg.kiosk_mode = bool(raw.get("kiosk_mode", cfg.kiosk_mode))
+        cfg.display_mode = str(raw.get("display_mode", cfg.display_mode))
+        pip = raw.get("pip_rect_norm")
+        if isinstance(pip, list) and len(pip) == 4:
+            cfg.pip_rect_norm = [float(x) for x in pip]
+        cfg.active_alignment_profile = str(
+            raw.get("active_alignment_profile", cfg.active_alignment_profile)
+        )
+        cfg.active_ruler_profile = str(
+            raw.get("active_ruler_profile", cfg.active_ruler_profile)
+        )
+
+        if isinstance(raw.get("camera"), dict):
+            cfg.camera = _filter_dataclass(CameraConfig, raw["camera"])
+        if isinstance(raw.get("thermal"), dict):
+            cfg.thermal = _filter_dataclass(ThermalConfig, raw["thermal"])
+        if isinstance(raw.get("report_defaults"), dict):
+            cfg.report_defaults = _filter_dataclass(ReportDefaults, raw["report_defaults"])
+
+        align_raw = raw.get("alignment_profiles")
+        if isinstance(align_raw, dict) and align_raw:
+            parsed_align: dict[str, AlignmentProfile] = {}
+            for name, pdata in align_raw.items():
+                if isinstance(pdata, dict):
+                    prof = _filter_dataclass(AlignmentProfile, pdata)
+                    prof.name = name
+                    parsed_align[name] = prof
+            if parsed_align:
+                cfg.alignment_profiles = parsed_align
+
+        ruler_raw = raw.get("ruler_profiles")
+        if isinstance(ruler_raw, dict) and ruler_raw:
+            parsed_ruler: dict[str, RulerProfile] = {}
+            for name, rdata in ruler_raw.items():
+                if isinstance(rdata, dict):
+                    prof = _filter_dataclass(RulerProfile, rdata)
+                    prof.name = name
+                    parsed_ruler[name] = prof
+            if parsed_ruler:
+                cfg.ruler_profiles = parsed_ruler
+
+        self.config = cfg
+        return self.config
+
+    def save(self) -> Path:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = asdict(self.config)
+        tmp_path = self.path.with_suffix(".tmp")
+        tmp_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        os.replace(tmp_path, self.path)
+        return self.path

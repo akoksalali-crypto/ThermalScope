@@ -1,0 +1,7 @@
+PySide6>=6.7.0
+opencv-python>=4.9.0
+numpy>=1.26.0
+fpdf2>=2.7.9
+cv2-enumerate-cameras>=1.1.15
+pyinstaller>=6.6.0
+pytest>=8.0.0
