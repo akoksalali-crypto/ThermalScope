@@ -18,8 +18,11 @@ from core.camera_discovery import (
     resolve_camera_device,
 )
 from core.demo_simulator import DemoMicroscopeGenerator, DemoP2ProGenerator
+from utils.uvc_control import set_dshow_powerline_frequency
 
 WAITING_MESSAGE = "Kamera Bağlantısı Bekleniyor / Yeniden Bağlanıyor..."
+IDLE_STATUS_MICRO = "Mikroskop: Boşta — Kamera Bağlantısı Bekleniyor..."
+IDLE_STATUS_THERMAL = "Termal: Boşta — Kamera Bağlantısı Bekleniyor..."
 
 
 class MicroscopeThread(QThread):
@@ -31,6 +34,8 @@ class MicroscopeThread(QThread):
     device_rebound = Signal(object)  # CameraDevice when index changes on reconnect
 
     MAX_CONSECUTIVE_FAILURES = 15
+    NO_SIGNAL_TIMEOUT_SEC = 3.0
+    STARTUP_WARMUP_SEC = 2.0
     RECONNECT_INTERVAL_SEC = 2.0
 
     def __init__(self, parent=None) -> None:
@@ -53,8 +58,19 @@ class MicroscopeThread(QThread):
 
         self._latest_frame: Optional[np.ndarray] = None
         self._measured_fps: float = 0.0
-        self._connected: bool = True
-        self._conn_msg: str = ""
+        self._connected: bool = False
+        self._idle: bool = True
+        self._conn_msg: str = WAITING_MESSAGE
+        self._brightness: int = 0
+        self._exposure: int = 0
+        self._contrast: int = -1
+        self._saturation: int = -1
+        self._sharpness: int = -1
+        self._wb_temp: int = 0
+        self._powerline_hz: int = 50
+        self._apply_brightness: bool = False
+        self._open_driver_settings: bool = False
+        self._uvc_dirty: bool = False
         self._demo = DemoMicroscopeGenerator()
 
     def configure(
@@ -97,9 +113,41 @@ class MicroscopeThread(QThread):
     def set_demo_fault(self, active: bool) -> None:
         self._demo.set_fault_active(active)
 
+    def set_uvc_controls(
+        self,
+        brightness: int,
+        exposure: int,
+        powerline_hz: Optional[int] = None,
+        contrast: int = -1,
+        saturation: int = -1,
+        sharpness: int = -1,
+        wb_temp: int = 0,
+        apply_brightness: bool = True,
+    ) -> None:
+        with self._lock:
+            self._brightness = int(brightness)
+            self._exposure = int(exposure)
+            if powerline_hz is not None:
+                self._powerline_hz = int(powerline_hz)
+            self._contrast = int(contrast)
+            self._saturation = int(saturation)
+            self._sharpness = int(sharpness)
+            self._wb_temp = int(wb_temp)
+            self._apply_brightness = bool(apply_brightness)
+            self._uvc_dirty = True
+
+    def open_driver_settings(self) -> None:
+        with self._lock:
+            self._open_driver_settings = True
+        self._cfg_event.set()
+
     def is_connected(self) -> bool:
         with self._lock:
             return self._connected
+
+    def is_idle(self) -> bool:
+        with self._lock:
+            return self._idle
 
     def get_connection_message(self) -> str:
         with self._lock:
@@ -117,12 +165,16 @@ class MicroscopeThread(QThread):
         self._cfg_event.set()
         self.wait(3000)
 
-    def _set_conn_state(self, connected: bool, msg: str) -> None:
+    def _set_conn_state(
+        self, connected: bool, msg: str, idle: Optional[bool] = None
+    ) -> None:
         changed = False
+        idle_val = (not connected) if idle is None else bool(idle)
         with self._lock:
-            if self._connected != connected or self._conn_msg != msg:
+            if self._connected != connected or self._conn_msg != msg or self._idle != idle_val:
                 self._connected = connected
                 self._conn_msg = msg
+                self._idle = idle_val
                 changed = True
             if not connected:
                 self._latest_frame = None
@@ -130,11 +182,50 @@ class MicroscopeThread(QThread):
         if changed:
             self.connection_state_changed.emit(connected, msg)
 
+    @staticmethod
+    def _apply_uvc_controls(
+        cap: cv2.VideoCapture,
+        brightness: int,
+        exposure: int,
+        contrast: int = -1,
+        saturation: int = -1,
+        sharpness: int = -1,
+        wb_temp: int = 0,
+        apply_brightness: bool = False,
+    ) -> None:
+        try:
+            if apply_brightness:
+                cap.set(cv2.CAP_PROP_BRIGHTNESS, float(brightness))
+            if contrast >= 0:
+                cap.set(cv2.CAP_PROP_CONTRAST, float(contrast))
+            if saturation >= 0:
+                cap.set(cv2.CAP_PROP_SATURATION, float(saturation))
+            if sharpness >= 0:
+                cap.set(cv2.CAP_PROP_SHARPNESS, float(sharpness))
+            if exposure == 0:
+                cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.75)
+            else:
+                cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+                cap.set(cv2.CAP_PROP_EXPOSURE, float(exposure))
+            if wb_temp <= 0:
+                cap.set(cv2.CAP_PROP_AUTO_WB, 1.0)
+            else:
+                cap.set(cv2.CAP_PROP_AUTO_WB, 0.0)
+                cap.set(cv2.CAP_PROP_WB_TEMPERATURE, float(wb_temp))
+        except Exception:
+            pass
+
     def _open_live_capture(
-        self, index: int, width: int, height: int, fps: int
+        self,
+        index: int,
+        width: int,
+        height: int,
+        fps: int,
+        powerline_hz: int = 50,
     ) -> Optional[cv2.VideoCapture]:
         if index < 0:
             return None
+        set_dshow_powerline_frequency(index, powerline_hz)
         cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
         if not cap.isOpened():
             cap.release()
@@ -194,6 +285,9 @@ class MicroscopeThread(QThread):
         fps_t0 = time.perf_counter()
         consecutive_failures = 0
         tried_direct_open = False
+        last_valid_frame_t = time.monotonic()
+        opened_at = time.monotonic()
+        had_valid_frame = False
 
         while self._running:
             with self._lock:
@@ -206,6 +300,20 @@ class MicroscopeThread(QThread):
                 width = self._width
                 height = self._height
                 target_fps = self._target_fps
+                brightness = self._brightness
+                exposure = self._exposure
+                contrast = self._contrast
+                saturation = self._saturation
+                sharpness = self._sharpness
+                wb_temp = self._wb_temp
+                powerline_hz = self._powerline_hz
+                apply_brightness = self._apply_brightness
+                open_settings = self._open_driver_settings
+                if open_settings:
+                    self._open_driver_settings = False
+                uvc_dirty = self._uvc_dirty
+                if uvc_dirty:
+                    self._uvc_dirty = False
                 if reconf:
                     self._reconfigure = False
 
@@ -226,6 +334,7 @@ class MicroscopeThread(QThread):
                     cap = None
                 consecutive_failures = 0
                 tried_direct_open = False
+                had_valid_frame = False
                 fps_count = 0
                 fps_t0 = 0.0
 
@@ -254,11 +363,28 @@ class MicroscopeThread(QThread):
             if cap is None:
                 if not tried_direct_open and dev_idx >= 0 and dev_idx != WAITING_DEVICE_INDEX:
                     tried_direct_open = True
-                    cap = self._open_live_capture(dev_idx, width, height, target_fps)
+                    cap = self._open_live_capture(
+                        dev_idx, width, height, target_fps, powerline_hz
+                    )
+                    if cap is not None:
+                        self._apply_uvc_controls(
+                            cap,
+                            brightness,
+                            exposure,
+                            contrast,
+                            saturation,
+                            sharpness,
+                            wb_temp,
+                            apply_brightness,
+                        )
+                        now_m = time.monotonic()
+                        opened_at = now_m
+                        last_valid_frame_t = now_m
+                        had_valid_frame = False
 
                 if cap is None:
-                    self._set_conn_state(False, WAITING_MESSAGE)
-                    self.status_changed.emit("Mikroskop: Bağlantı Bekleniyor...", 0.0)
+                    self._set_conn_state(False, WAITING_MESSAGE, idle=True)
+                    self.status_changed.emit(IDLE_STATUS_MICRO, 0.0)
                     self._cfg_event.wait(self.RECONNECT_INTERVAL_SEC)
                     self._cfg_event.clear()
                     if not self._running:
@@ -286,39 +412,85 @@ class MicroscopeThread(QThread):
                                 or self._device_index == DEMO_MICROSCOPE_INDEX
                             )
                         if still_valid:
-                            cap = self._open_live_capture(target_idx, width, height, target_fps)
+                            cap = self._open_live_capture(
+                                target_idx, width, height, target_fps, powerline_hz
+                            )
                             if cap is not None:
+                                self._apply_uvc_controls(
+                                    cap,
+                                    brightness,
+                                    exposure,
+                                    contrast,
+                                    saturation,
+                                    sharpness,
+                                    wb_temp,
+                                    apply_brightness,
+                                )
                                 consecutive_failures = 0
-                                self._set_conn_state(True, "")
+                                now_m = time.monotonic()
+                                opened_at = now_m
+                                last_valid_frame_t = now_m
+                                had_valid_frame = False
                     continue
 
                 consecutive_failures = 0
-                self._set_conn_state(True, "")
-                actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or width
-                actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or height
-                self.status_changed.emit(f"Mikroskop ({actual_w}x{actual_h} MJPG)", 0.0)
+                now_m = time.monotonic()
+                opened_at = now_m
+                last_valid_frame_t = now_m
+                had_valid_frame = False
+
+            if uvc_dirty and cap is not None:
+                set_dshow_powerline_frequency(dev_idx, powerline_hz)
+                self._apply_uvc_controls(
+                    cap,
+                    brightness,
+                    exposure,
+                    contrast,
+                    saturation,
+                    sharpness,
+                    wb_temp,
+                    apply_brightness,
+                )
+
+            if open_settings and cap is not None:
+                try:
+                    cap.set(cv2.CAP_PROP_SETTINGS, 1)
+                except Exception:
+                    pass
 
             ok, frame = cap.read()
-            if not ok or frame is None or frame.size == 0:
+            blank_frame = (
+                not ok
+                or frame is None
+                or frame.size == 0
+                or int(frame.max()) == 0
+            )
+            if blank_frame:
+                now_m = time.monotonic()
+                if not had_valid_frame and (now_m - opened_at) < self.STARTUP_WARMUP_SEC:
+                    self.msleep(25)
+                    continue
                 consecutive_failures += 1
-                if consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES:
+                timed_out = (now_m - last_valid_frame_t) >= self.NO_SIGNAL_TIMEOUT_SEC
+                if consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES or timed_out:
                     cap.release()
                     cap = None
                     consecutive_failures = 0
                     tried_direct_open = True
-                    self._set_conn_state(False, WAITING_MESSAGE)
-                    self.status_changed.emit(
-                        "Mikroskop: Bağlantı Koptu — Yeniden Bağlanıyor...", 0.0
-                    )
+                    had_valid_frame = False
+                    self._set_conn_state(False, WAITING_MESSAGE, idle=True)
+                    self.status_changed.emit(IDLE_STATUS_MICRO, 0.0)
                     self.error_occurred.emit(
-                        f"Mikroskop bağlantısı koptu (#{dev_idx}). Yeniden bağlanılıyor..."
+                        f"Mikroskop görüntüsü algılanmadı (#{dev_idx}). Kanal boşta, yeniden bağlanılıyor..."
                     )
                 else:
                     self.msleep(15)
                 continue
 
+            had_valid_frame = True
             consecutive_failures = 0
-            self._set_conn_state(True, "")
+            last_valid_frame_t = time.monotonic()
+            self._set_conn_state(True, "", idle=False)
             with self._lock:
                 self._latest_frame = frame
 
@@ -346,6 +518,8 @@ class ThermalThread(QThread):
     device_rebound = Signal(object)
 
     MAX_CONSECUTIVE_FAILURES = 15
+    NO_SIGNAL_TIMEOUT_SEC = 3.0
+    STARTUP_WARMUP_SEC = 2.0
     RECONNECT_INTERVAL_SEC = 2.0
 
     def __init__(self, parent=None) -> None:
@@ -365,8 +539,9 @@ class ThermalThread(QThread):
 
         self._latest_raw: Optional[np.ndarray] = None
         self._measured_fps: float = 0.0
-        self._connected: bool = True
-        self._conn_msg: str = ""
+        self._connected: bool = False
+        self._idle: bool = True
+        self._conn_msg: str = WAITING_MESSAGE
         self._demo = DemoP2ProGenerator()
 
     def configure(
@@ -407,6 +582,10 @@ class ThermalThread(QThread):
         with self._lock:
             return self._connected
 
+    def is_idle(self) -> bool:
+        with self._lock:
+            return self._idle
+
     def get_connection_message(self) -> str:
         with self._lock:
             return self._conn_msg
@@ -420,12 +599,16 @@ class ThermalThread(QThread):
         self._cfg_event.set()
         self.wait(3000)
 
-    def _set_conn_state(self, connected: bool, msg: str) -> None:
+    def _set_conn_state(
+        self, connected: bool, msg: str, idle: Optional[bool] = None
+    ) -> None:
         changed = False
+        idle_val = (not connected) if idle is None else bool(idle)
         with self._lock:
-            if self._connected != connected or self._conn_msg != msg:
+            if self._connected != connected or self._conn_msg != msg or self._idle != idle_val:
                 self._connected = connected
                 self._conn_msg = msg
+                self._idle = idle_val
                 changed = True
             if not connected:
                 self._latest_raw = None
@@ -501,6 +684,7 @@ class ThermalThread(QThread):
         fps_t0 = time.perf_counter()
         consecutive_failures = 0
         tried_direct_open = False
+        last_valid_frame_t = time.monotonic()
 
         while self._running:
             with self._lock:
@@ -530,6 +714,7 @@ class ThermalThread(QThread):
                     cap = None
                 consecutive_failures = 0
                 tried_direct_open = False
+                had_valid_frame = False
                 fps_count = 0
                 fps_t0 = 0.0
 
@@ -558,10 +743,12 @@ class ThermalThread(QThread):
                 if not tried_direct_open and dev_idx >= 0 and dev_idx != WAITING_DEVICE_INDEX:
                     tried_direct_open = True
                     cap, backend_label, probe_frame = self._open_p2pro_capture(dev_idx)
+                    if cap is not None:
+                        last_valid_frame_t = time.monotonic()
 
                 if cap is None:
-                    self._set_conn_state(False, WAITING_MESSAGE)
-                    self.status_changed.emit("Termal: Bağlantı Bekleniyor...", 0.0, False)
+                    self._set_conn_state(False, WAITING_MESSAGE, idle=True)
+                    self.status_changed.emit(IDLE_STATUS_THERMAL, 0.0, False)
                     self._cfg_event.wait(self.RECONNECT_INTERVAL_SEC)
                     self._cfg_event.clear()
                     if not self._running:
@@ -592,14 +779,16 @@ class ThermalThread(QThread):
                             cap, backend_label, probe_frame = self._open_p2pro_capture(target_idx)
                             if cap is not None:
                                 consecutive_failures = 0
-                                self._set_conn_state(True, "")
+                                last_valid_frame_t = time.monotonic()
+                                self._set_conn_state(True, "", idle=False)
                                 if probe_frame is not None:
                                     with self._lock:
                                         self._latest_raw = probe_frame
                     continue
 
                 consecutive_failures = 0
-                self._set_conn_state(True, "")
+                last_valid_frame_t = time.monotonic()
+                self._set_conn_state(True, "", idle=False)
                 if probe_frame is not None:
                     with self._lock:
                         self._latest_raw = probe_frame
@@ -607,24 +796,24 @@ class ThermalThread(QThread):
             ok, raw = cap.read()
             if not ok or raw is None or raw.size == 0:
                 consecutive_failures += 1
-                if consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES:
+                timed_out = (time.monotonic() - last_valid_frame_t) >= self.NO_SIGNAL_TIMEOUT_SEC
+                if consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES or timed_out:
                     cap.release()
                     cap = None
                     consecutive_failures = 0
                     tried_direct_open = True
-                    self._set_conn_state(False, WAITING_MESSAGE)
-                    self.status_changed.emit(
-                        "Termal: Bağlantı Koptu — Yeniden Bağlanıyor...", 0.0, False
-                    )
+                    self._set_conn_state(False, WAITING_MESSAGE, idle=True)
+                    self.status_changed.emit(IDLE_STATUS_THERMAL, 0.0, False)
                     self.error_occurred.emit(
-                        f"Termal kamera bağlantısı koptu (#{dev_idx}). Yeniden bağlanılıyor..."
+                        f"Termal kamera görüntüsü algılanmadı (#{dev_idx}). Kanal boşta, yeniden bağlanılıyor..."
                     )
                 else:
                     self.msleep(15)
                 continue
 
             consecutive_failures = 0
-            self._set_conn_state(True, "")
+            last_valid_frame_t = time.monotonic()
+            self._set_conn_state(True, "", idle=False)
             with self._lock:
                 self._latest_raw = raw
 

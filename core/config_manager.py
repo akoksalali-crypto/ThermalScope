@@ -11,9 +11,12 @@ from typing import Any
 from utils.paths import config_path
 
 RESOLUTION_PRESETS: list[tuple[str, int, int, int]] = [
-    ("3840x2160 @ 30fps (4K)", 3840, 2160, 30),
-    ("1920x1080 @ 60fps (FHD)", 1920, 1080, 60),
-    ("1280x720 @ 60fps (HD)", 1280, 720, 60),
+    ("3840x2160 @ 30fps (4K 16:9)", 3840, 2160, 30),
+    ("1920x1080 @ 60fps (FHD 16:9)", 1920, 1080, 60),
+    ("1280x720 @ 60fps (HD 16:9)", 1280, 720, 60),
+    ("2592x1944 @ 15fps (5MP 4:3)", 2592, 1944, 15),
+    ("1600x1200 @ 30fps (4:3)", 1600, 1200, 30),
+    ("1280x960 @ 30fps (4:3)", 1280, 960, 30),
 ]
 
 
@@ -27,11 +30,26 @@ class CameraConfig:
     microscope_width: int = 1920
     microscope_height: int = 1080
     microscope_fps: int = 60
+    microscope_aspect_mode: str = "fit"  # "fit", "fill", "stretch"
+    microscope_flip_h: bool = False
+    microscope_flip_v: bool = False
+    microscope_rotation: int = 0
+    microscope_brightness: int = 0
+    microscope_exposure: int = 0
+    microscope_contrast: int = -1
+    microscope_saturation: int = -1
+    microscope_sharpness: int = -1
+    microscope_wb_temp: int = 0
+    microscope_powerline_hz: int = 50
+    microscope_safe_startup_1080p: bool = True
     thermal_index: int = -102
     thermal_name: str = "Demo: InfiRay P2 Pro Y16 (Sanal)"
     thermal_device_name: str = ""
     thermal_device_path: str = ""
     thermal_vid_pid: str = ""
+    thermal_flip_h: bool = False
+    thermal_flip_v: bool = False
+    thermal_rotation: int = 0
 
 
 @dataclass
@@ -48,6 +66,12 @@ class ThermalConfig:
     isotherm_threshold_c: float = 45.0
     msx_enabled: bool = False
     msx_strength: float = 0.35
+    colorbar_enabled: bool = True
+    span_lock_enabled: bool = False
+    span_min_c: float = 20.0
+    span_max_c: float = 90.0
+    alarm_sound_enabled: bool = False
+    alarm_auto_snapshot: bool = False
 
 
 @dataclass

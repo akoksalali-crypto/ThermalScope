@@ -436,3 +436,146 @@ def test_confirm_and_exit_quits_qapplication_with_tray_enabled(tmp_path, monkeyp
         win._force_quit = True
         win.close()
         app.processEvents()
+
+
+def test_microscope_blank_frames_go_idle_and_recover(monkeypatch):
+    state = {"phase": "blank"}
+    blank_frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    valid_frame = np.full((120, 160, 3), 90, dtype=np.uint8)
+
+    class FakeBlankCap:
+        def __init__(self, idx, backend):
+            self.opened = True
+
+        def isOpened(self):
+            return self.opened
+
+        def set(self, prop, val):
+            return True
+
+        def get(self, prop):
+            return 160
+
+        def read(self):
+            if not self.opened:
+                return False, None
+            if state["phase"] == "blank":
+                return True, blank_frame.copy()
+            return True, valid_frame.copy()
+
+        def release(self):
+            self.opened = False
+
+    cam0 = CameraDevice(
+        index=0,
+        name="[0] 4K Micro (1BCF:2C99)",
+        backend="dshow",
+        raw_name="4K Micro",
+        device_path=r"\\?\usb#micro",
+        vid_pid="1BCF:2C99",
+    )
+    monkeypatch.setattr(ct_mod.cv2, "VideoCapture", FakeBlankCap)
+    monkeypatch.setattr(ct_mod, "enumerate_cameras", lambda include_demo=False: [cam0])
+    monkeypatch.setattr(MicroscopeThread, "RECONNECT_INTERVAL_SEC", 0.05)
+    monkeypatch.setattr(MicroscopeThread, "STARTUP_WARMUP_SEC", 0.05)
+
+    statuses = []
+    thread = MicroscopeThread()
+    thread.status_changed.connect(
+        lambda txt, _fps: statuses.append(txt), Qt.ConnectionType.DirectConnection
+    )
+    thread.configure(0, 160, 120, 30, device_name="4K Micro", vid_pid="1BCF:2C99")
+    thread.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if thread.is_idle() and not thread.is_connected() and any("Boşta" in s for s in statuses):
+                break
+            time.sleep(0.02)
+        assert thread.is_idle() is True
+        assert thread.is_connected() is False
+        assert "Bekleniyor" in thread.get_connection_message()
+        assert any("Boşta" in s for s in statuses)
+
+        state["phase"] = "valid"
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if thread.is_connected() and not thread.is_idle() and thread.get_latest_frame()[0] is not None:
+                break
+            time.sleep(0.02)
+        assert thread.is_connected() is True
+        assert thread.is_idle() is False
+        assert thread.get_latest_frame()[0] is not None
+    finally:
+        thread.stop()
+
+
+def test_microscope_startup_warmup_prevents_premature_reset(monkeypatch):
+    state = {"reads": 0, "released": 0, "powerline_calls": [], "cap_sets": []}
+    blank_frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    valid_frame = np.full((120, 160, 3), 90, dtype=np.uint8)
+
+    class FakeWarmupCap:
+        def __init__(self, idx, backend):
+            self.opened = True
+
+        def isOpened(self):
+            return self.opened
+
+        def set(self, prop, val):
+            state["cap_sets"].append((prop, val))
+            return True
+
+        def get(self, prop):
+            return 160
+
+        def read(self):
+            if not self.opened:
+                return False, None
+            state["reads"] += 1
+            if state["reads"] <= 20:
+                return True, blank_frame.copy()
+            return True, valid_frame.copy()
+
+        def release(self):
+            if self.opened:
+                state["released"] += 1
+            self.opened = False
+
+    monkeypatch.setattr(ct_mod.cv2, "VideoCapture", FakeWarmupCap)
+    monkeypatch.setattr(
+        ct_mod,
+        "set_dshow_powerline_frequency",
+        lambda idx, hz=50: state["powerline_calls"].append((idx, hz)) or True,
+    )
+    monkeypatch.setattr(MicroscopeThread, "STARTUP_WARMUP_SEC", 2.0)
+
+    thread = MicroscopeThread()
+    thread.set_uvc_controls(0, 0, 50)
+    thread.configure(0, 1920, 1080, 60, device_name="4K Micro", vid_pid="1BCF:2C99")
+    thread.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if thread.is_connected() and thread.get_latest_frame()[0] is not None:
+                break
+            time.sleep(0.02)
+        assert thread.is_connected() is True
+        assert thread.is_idle() is False
+        assert state["released"] == 0
+        assert (0, 50) in state["powerline_calls"]
+
+        # Verify brightness=0 is explicitly applied and open_driver_settings invokes CAP_PROP_SETTINGS
+        thread.set_uvc_controls(0, 0, 50, contrast=45, wb_temp=4800, apply_brightness=True)
+        thread.open_driver_settings()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if (ct_mod.cv2.CAP_PROP_SETTINGS, 1) in state["cap_sets"]:
+                break
+            time.sleep(0.02)
+        assert (ct_mod.cv2.CAP_PROP_BRIGHTNESS, 0.0) in state["cap_sets"]
+        assert (ct_mod.cv2.CAP_PROP_CONTRAST, 45.0) in state["cap_sets"]
+        assert (ct_mod.cv2.CAP_PROP_WB_TEMPERATURE, 4800.0) in state["cap_sets"]
+        assert (ct_mod.cv2.CAP_PROP_SETTINGS, 1) in state["cap_sets"]
+    finally:
+        thread.stop()

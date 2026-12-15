@@ -7,6 +7,7 @@ import pytest
 from core.compositor import CompositeState, CompositorEngine, DisplayMode
 from core.config_manager import ConfigManager
 from core.demo_simulator import DemoMicroscopeGenerator, DemoP2ProGenerator
+from core.thermal_parser import ThermalParser
 
 
 def test_compositor_all_modes_with_demo_4k_and_p2pro():
@@ -65,6 +66,7 @@ def test_headless_main_window_smoke(tmp_path, monkeypatch):
 
         win.set_display_mode(DisplayMode.SPLIT_SCREEN)
         win.set_display_mode(DisplayMode.PIP)
+        win.set_display_mode(DisplayMode.THERMAL_ONLY)
         win.set_display_mode(DisplayMode.OVERLAY)
         win._step_opacity(10)
         win._cycle_palette()
@@ -83,7 +85,272 @@ def test_headless_main_window_smoke(tmp_path, monkeypatch):
         assert win.capture_after_snapshot() is True
         assert win._before_snapshot is not None
         assert win._after_snapshot is not None
+
+        # Verify spot pins, transform/UVC controls, toast, and shortcuts help
+        from PySide6.QtWidgets import QMessageBox
+
+        help_calls = []
+        monkeypatch.setattr(
+            QMessageBox, "information", lambda *a, **kw: help_calls.append(a[1])
+        )
+        win._on_spot_pin_added(0.25, 0.25)
+        win._on_spot_pin_added(0.65, 0.65)
+        assert len(win._state.spot_pins_norm) == 2
+        win._clear_spot_pins()
+        assert len(win._state.spot_pins_norm) == 0
+
+        win._on_camera_transform_changed(True, False, 90, False, True, 180)
+        assert win.cfg.camera.microscope_rotation == 90
+        assert win.cfg.camera.thermal_rotation == 180
+        win._on_camera_uvc_changed(
+            {
+                "brightness": 12,
+                "exposure": -5,
+                "contrast": 55,
+                "saturation": 60,
+                "sharpness": 70,
+                "wb_temp": 5200,
+                "powerline_hz": 50,
+                "safe_startup_1080p": True,
+            }
+        )
+        assert win.cfg.camera.microscope_brightness == 12
+        assert win.cfg.camera.microscope_exposure == -5
+        assert win.cfg.camera.microscope_contrast == 55
+        assert win.cfg.camera.microscope_saturation == 60
+        assert win.cfg.camera.microscope_sharpness == 70
+        assert win.cfg.camera.microscope_wb_temp == 5200
+        assert win.cfg.camera.microscope_powerline_hz == 50
+        assert win.cfg.camera.microscope_safe_startup_1080p is True
+
+        win._reset_camera_uvc()
+        assert win.cfg.camera.microscope_brightness == 0
+        assert win.cfg.camera.microscope_contrast == -1
+        assert win.cfg.camera.microscope_wb_temp == 0
+
+        win.viewport.show_toast("Test Toast", 500)
+        assert win.viewport._toast_text == "Test Toast"
+        win.open_shortcuts_help()
+        assert len(help_calls) == 1
     finally:
         win._force_quit = True
         win.close()
         app.processEvents()
+
+
+def test_camera_flip_microscope_and_thermal(tmp_path):
+    # 1. Config persistence for flip flags
+    cfg_path = tmp_path / "config.json"
+    mgr = ConfigManager(cfg_path)
+    cfg = mgr.load()
+    cfg.camera.microscope_flip_h = True
+    cfg.camera.microscope_flip_v = True
+    cfg.camera.thermal_flip_h = True
+    cfg.camera.thermal_flip_v = False
+    mgr.save()
+
+    reloaded = ConfigManager(cfg_path).load()
+    assert reloaded.camera.microscope_flip_h is True
+    assert reloaded.camera.microscope_flip_v is True
+    assert reloaded.camera.thermal_flip_h is True
+    assert reloaded.camera.thermal_flip_v is False
+
+    # 2. Microscope horizontal & vertical flip in MICROSCOPE_ONLY
+    micro = np.zeros((240, 320, 3), dtype=np.uint8)
+    micro[10:30, 10:30] = (255, 255, 255)  # top-left marker
+
+    m_h = CompositorEngine.compose(
+        micro,
+        None,
+        CompositeState(display_mode=DisplayMode.MICROSCOPE_ONLY, micro_flip_h=True),
+        (320, 240),
+    )
+    assert m_h.composed_bgr[20, 300].mean() > 200
+    assert m_h.composed_bgr[20, 20].mean() < 10
+
+    m_v = CompositorEngine.compose(
+        micro,
+        None,
+        CompositeState(display_mode=DisplayMode.MICROSCOPE_ONLY, micro_flip_v=True),
+        (320, 240),
+    )
+    assert m_v.composed_bgr[220, 20].mean() > 200
+    assert m_v.composed_bgr[20, 20].mean() < 10
+
+    m_hv = CompositorEngine.compose(
+        micro,
+        None,
+        CompositeState(
+            display_mode=DisplayMode.MICROSCOPE_ONLY,
+            micro_flip_h=True,
+            micro_flip_v=True,
+        ),
+        (320, 240),
+    )
+    assert m_hv.composed_bgr[220, 300].mean() > 200
+
+    # 3. Thermal horizontal & vertical flip in THERMAL_ONLY (hot spot moves cleanly)
+    raw_u16 = np.full((384, 256), int((25.0 + 273.15) * 64), dtype=np.uint16)
+    raw_u16[192 + 24 : 192 + 32, 30:38] = int((85.0 + 273.15) * 64)  # top-left hotspot
+
+    def _hotspot_xy(fh: bool, fv: bool) -> tuple[int, int]:
+        meta = CompositorEngine.compose(
+            None,
+            raw_u16,
+            CompositeState(
+                display_mode=DisplayMode.THERMAL_ONLY,
+                thermal_flip_h=fh,
+                thermal_flip_v=fv,
+                hotspot_enabled=False,
+            ),
+            (640, 480),
+        )
+        assert meta.temp_map_canvas is not None
+        idx = int(np.nanargmax(meta.temp_map_canvas))
+        y, x = divmod(idx, 640)
+        return x, y
+
+    x0, y0 = _hotspot_xy(False, False)
+    xh, yh = _hotspot_xy(True, False)
+    xv, yv = _hotspot_xy(False, True)
+    xhv, yhv = _hotspot_xy(True, True)
+
+    assert x0 < 320 and y0 < 240
+    assert xh > 320 and yh < 240
+    assert xv < 320 and yv > 240
+    assert xhv > 320 and yhv > 240
+
+
+def test_span_lock_rotation_colorbar_spot_pins_and_config(tmp_path):
+    # 1. Config persistence for new camera & thermal options
+    cfg_path = tmp_path / "config_ux.json"
+    mgr = ConfigManager(cfg_path)
+    cfg = mgr.load()
+    cfg.camera.microscope_rotation = 90
+    cfg.camera.thermal_rotation = 270
+    cfg.camera.microscope_brightness = 15
+    cfg.camera.microscope_exposure = -6
+    cfg.camera.microscope_contrast = 40
+    cfg.camera.microscope_saturation = 55
+    cfg.camera.microscope_sharpness = 65
+    cfg.camera.microscope_wb_temp = 4600
+    cfg.camera.microscope_powerline_hz = 60
+    cfg.camera.microscope_safe_startup_1080p = False
+    cfg.thermal.colorbar_enabled = False
+    cfg.thermal.span_lock_enabled = True
+    cfg.thermal.span_min_c = 25.0
+    cfg.thermal.span_max_c = 85.0
+    cfg.thermal.alarm_sound_enabled = True
+    cfg.thermal.alarm_auto_snapshot = True
+    mgr.save()
+
+    reloaded = ConfigManager(cfg_path).load()
+    assert reloaded.camera.microscope_rotation == 90
+    assert reloaded.camera.thermal_rotation == 270
+    assert reloaded.camera.microscope_brightness == 15
+    assert reloaded.camera.microscope_exposure == -6
+    assert reloaded.camera.microscope_contrast == 40
+    assert reloaded.camera.microscope_saturation == 55
+    assert reloaded.camera.microscope_sharpness == 65
+    assert reloaded.camera.microscope_wb_temp == 4600
+    assert reloaded.camera.microscope_powerline_hz == 60
+    assert reloaded.camera.microscope_safe_startup_1080p is False
+    assert reloaded.thermal.colorbar_enabled is False
+    assert reloaded.thermal.span_lock_enabled is True
+    assert reloaded.thermal.span_min_c == 25.0
+    assert reloaded.thermal.span_max_c == 85.0
+    assert reloaded.thermal.alarm_sound_enabled is True
+    assert reloaded.thermal.alarm_auto_snapshot is True
+
+    # 2. Manual span lock keeps color consistent even when a hot outlier enters frame
+    preview = np.zeros((10, 10, 3), dtype=np.uint8)
+    t_base = np.full((10, 10), 50.0, dtype=np.float32)
+    t_base[0, 0] = 25.0
+    t_outlier = t_base.copy()
+    t_outlier[9, 9] = 150.0
+
+    c1, _ = ThermalParser.render_colormap(
+        t_base, preview, palette_name="Ironbow", manual_range=(20.0, 90.0)
+    )
+    c2, _ = ThermalParser.render_colormap(
+        t_outlier, preview, palette_name="Ironbow", manual_range=(20.0, 90.0)
+    )
+    assert np.array_equal(c1[5, 5], c2[5, 5])
+
+    # 3. 90-degree rotation + colorbar + spot pins in compositor
+    micro = np.zeros((240, 320, 3), dtype=np.uint8)
+    micro[10:30, 10:30] = (255, 255, 255)  # top-left in 320x240 -> top-right after 90° CW (240x320)
+    raw_u16 = np.full((384, 256), int((25.0 + 273.15) * 64), dtype=np.uint16)
+    raw_u16[192 + 10 : 192 + 30, 10:30] = int((80.0 + 273.15) * 64)
+
+    meta_rot = CompositorEngine.compose(
+        micro,
+        None,
+        CompositeState(
+            display_mode=DisplayMode.MICROSCOPE_ONLY,
+            micro_rotation=90,
+            colorbar_enabled=False,
+        ),
+        (480, 640),
+    )
+    assert meta_rot.micro_src_w == 240 and meta_rot.micro_src_h == 320
+    assert meta_rot.composed_bgr[40, 440].mean() > 200
+
+    meta_th = CompositorEngine.compose(
+        micro,
+        raw_u16,
+        CompositeState(
+            display_mode=DisplayMode.THERMAL_ONLY,
+            thermal_rotation=90,
+            colorbar_enabled=True,
+            spot_pins_norm=[(0.2, 0.2), (0.6, 0.6)],
+        ),
+        (640, 480),
+    )
+    assert meta_th.composed_bgr.shape == (480, 640, 3)
+    assert meta_th.temp_map_canvas is not None
+
+
+def test_microscope_aspect_modes_fit_fill_stretch(tmp_path):
+    # 1. Config persistence
+    cfg_path = tmp_path / "config_ar.json"
+    mgr = ConfigManager(cfg_path)
+    cfg = mgr.load()
+    cfg.camera.microscope_aspect_mode = "fill"
+    mgr.save()
+    assert ConfigManager(cfg_path).load().camera.microscope_aspect_mode == "fill"
+
+    # 2. Bright 16:9 microscope source with colored left/right side margins
+    micro = np.full((900, 1600, 3), 200, dtype=np.uint8)
+    micro[:, :150] = (0, 255, 0)      # green left border (cropped out by "fill")
+    micro[:, -150:] = (0, 0, 255)     # red right border (cropped out by "fill")
+
+    # Tall canvas (640x720) to force letterbox in "fit" and side crop in "fill"
+    fit_meta = CompositorEngine.compose(
+        micro,
+        None,
+        CompositeState(display_mode=DisplayMode.MICROSCOPE_ONLY, micro_aspect_mode="fit"),
+        (640, 720),
+    )
+    assert fit_meta.composed_bgr[10, 320].mean() < 5      # top letterbox bar is black
+    assert fit_meta.composed_bgr[710, 320].mean() < 5     # bottom letterbox bar is black
+    assert fit_meta.composed_bgr[360, 320].mean() > 180   # center image is bright
+
+    fill_meta = CompositorEngine.compose(
+        micro,
+        None,
+        CompositeState(display_mode=DisplayMode.MICROSCOPE_ONLY, micro_aspect_mode="fill"),
+        (640, 720),
+    )
+    assert fill_meta.composed_bgr[10, 320].mean() > 180   # no top black bar
+    assert fill_meta.composed_bgr[710, 320].mean() > 180  # no bottom black bar
+    assert fill_meta.composed_bgr[360, 10].tolist() == [200, 200, 200]  # green side cropped
+
+    stretch_meta = CompositorEngine.compose(
+        micro,
+        None,
+        CompositeState(display_mode=DisplayMode.MICROSCOPE_ONLY, micro_aspect_mode="stretch"),
+        (640, 720),
+    )
+    assert stretch_meta.composed_bgr[10, 320].mean() > 180
+    assert stretch_meta.composed_bgr[360, 10][1] > 200    # green border preserved in stretch

@@ -79,6 +79,8 @@ class MainWindow(QMainWindow):
         self._sleeping = False if self._kiosk_mode else bool(start_hidden)
         self._frozen = False
         self._last_sparkline_push = 0.0
+        self._last_alarm_beep = 0.0
+        self._alarm_snap_taken_for_episode = False
 
         if self._kiosk_mode:
             self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
@@ -149,10 +151,21 @@ class MainWindow(QMainWindow):
         self._state.isotherm_threshold_c = th.isotherm_threshold_c
         self._state.msx_enabled = th.msx_enabled
         self._state.msx_strength = th.msx_strength
+        self._state.colorbar_enabled = th.colorbar_enabled
+        self._state.span_lock_enabled = th.span_lock_enabled
+        self._state.span_min_c = th.span_min_c
+        self._state.span_max_c = th.span_max_c
         self._state.alignment = self.cfg.current_alignment()
         self._state.ruler = self.cfg.current_ruler()
         self._state.grid_enabled = self._state.ruler.grid_enabled
         self._state.grid_spacing_mm = self._state.ruler.grid_spacing_mm
+        self._state.micro_flip_h = bool(self.cfg.camera.microscope_flip_h)
+        self._state.micro_flip_v = bool(self.cfg.camera.microscope_flip_v)
+        self._state.micro_rotation = int(self.cfg.camera.microscope_rotation) % 360
+        self._state.micro_aspect_mode = str(self.cfg.camera.microscope_aspect_mode or "fit")
+        self._state.thermal_flip_h = bool(self.cfg.camera.thermal_flip_h)
+        self._state.thermal_flip_v = bool(self.cfg.camera.thermal_flip_v)
+        self._state.thermal_rotation = int(self.cfg.camera.thermal_rotation) % 360
 
     def _push_state_to_compositor(self) -> None:
         # Pass a shallow copy of CompositeState so compositor reads consistent snapshot
@@ -174,15 +187,27 @@ class MainWindow(QMainWindow):
             isotherm_threshold_c=self._state.isotherm_threshold_c,
             msx_enabled=self._state.msx_enabled,
             msx_strength=self._state.msx_strength,
+            colorbar_enabled=self._state.colorbar_enabled,
+            span_lock_enabled=self._state.span_lock_enabled,
+            span_min_c=self._state.span_min_c,
+            span_max_c=self._state.span_max_c,
             grid_enabled=self._state.grid_enabled,
             grid_spacing_mm=self._state.grid_spacing_mm,
             roi_norm=self._state.roi_norm,
+            spot_pins_norm=list(self._state.spot_pins_norm),
             lines_norm=list(self._state.lines_norm),
             rects_norm=list(self._state.rects_norm),
             calibration_line_norm=self._state.calibration_line_norm,
             show_homography_handles=self._state.show_homography_handles,
             alignment=self._state.alignment,
             ruler=self._state.ruler,
+            micro_flip_h=self._state.micro_flip_h,
+            micro_flip_v=self._state.micro_flip_v,
+            micro_rotation=self._state.micro_rotation,
+            micro_aspect_mode=self._state.micro_aspect_mode,
+            thermal_flip_h=self._state.thermal_flip_h,
+            thermal_flip_v=self._state.thermal_flip_v,
+            thermal_rotation=self._state.thermal_rotation,
         )
         self.compositor_thread.update_state(snap)
 
@@ -208,15 +233,17 @@ class MainWindow(QMainWindow):
         tlay.addSpacing(8)
 
         self.top_mode_btns: dict[DisplayMode, QPushButton] = {}
-        for mode, lbl in [
-            (DisplayMode.SPLIT_SCREEN, "F1 Yan Yana"),
-            (DisplayMode.OVERLAY, "F2 Bindirme"),
-            (DisplayMode.PIP, "F3 PiP"),
-            (DisplayMode.MICROSCOPE_ONLY, "F4 4K"),
-            (DisplayMode.SPLIT_FREEZE, "F5 Kıyas"),
+        for mode, lbl, tip in [
+            (DisplayMode.SPLIT_SCREEN, "F1 Yan Yana", "4K Mikroskop ve Termal yan yana (F1)"),
+            (DisplayMode.OVERLAY, "F2 Bindirme", "Termal katmanı 4K üzerine bindir (F2)"),
+            (DisplayMode.PIP, "F3 PiP", "Resim içinde resim penceresi (F3)"),
+            (DisplayMode.MICROSCOPE_ONLY, "F4 4K", "Sadece 4K mikroskop görüntüsü (F4)"),
+            (DisplayMode.SPLIT_FREEZE, "F5 Kıyas", "Referans kart ile canlı kart kıyası (F5)"),
+            (DisplayMode.THERMAL_ONLY, "F6 Termal", "Sadece termal kamera görüntüsü (F6)"),
         ]:
             b = QPushButton(lbl)
             b.setCheckable(True)
+            b.setToolTip(tip)
             b.clicked.connect(lambda _c, m=mode: self.set_display_mode(m))
             tlay.addWidget(b)
             self.top_mode_btns[mode] = b
@@ -225,15 +252,24 @@ class MainWindow(QMainWindow):
 
         self.freeze_btn = QPushButton("Dondur (Space)")
         self.freeze_btn.setCheckable(True)
+        self.freeze_btn.setToolTip("Canlı görüntüyü dondur / devam ettir (Space)")
         self.zoom_lbl = QLabel("Zoom: 1.0x")
         self.zoom_lbl.setStyleSheet("color:#06B6D4; font-weight:700; padding:0 6px;")
         self.reset_zoom_btn = QPushButton("1.0x (R)")
+        self.reset_zoom_btn.setToolTip("Dijital yakınlaştırmayı sıfırla (R)")
         self.quick_before_btn = QPushButton("Öncesi")
+        self.quick_before_btn.setToolTip("Rapor için onarım öncesi görseli yakala")
         self.quick_after_btn = QPushButton("Sonrası")
+        self.quick_after_btn.setToolTip("Rapor için onarım sonrası görseli yakala")
         self.quick_report_btn = QPushButton("PDF Rapor (F12)")
         self.quick_report_btn.setObjectName("AccentBtn")
+        self.quick_report_btn.setToolTip("PDF müşteri tamir raporu oluştur (F12)")
+        self.help_btn = QPushButton("?")
+        self.help_btn.setFixedWidth(28)
+        self.help_btn.setToolTip("Klavye Kısayolları (H / ?)")
         self.toggle_panel_btn = QPushButton("Paneli Gizle")
         self.toggle_panel_btn.setCheckable(True)
+        self.toggle_panel_btn.setToolTip("Sağ ayar panelini gizle / göster")
 
         tlay.addWidget(self.freeze_btn)
         tlay.addWidget(self.zoom_lbl)
@@ -241,6 +277,7 @@ class MainWindow(QMainWindow):
         tlay.addWidget(self.quick_before_btn)
         tlay.addWidget(self.quick_after_btn)
         tlay.addWidget(self.quick_report_btn)
+        tlay.addWidget(self.help_btn)
         tlay.addWidget(self.toggle_panel_btn)
 
         if self._enable_tray:
@@ -329,8 +366,7 @@ class MainWindow(QMainWindow):
             ("F3", lambda: self.set_display_mode(DisplayMode.PIP)),
             ("F4", lambda: self.set_display_mode(DisplayMode.MICROSCOPE_ONLY)),
             ("F5", lambda: self.set_display_mode(DisplayMode.SPLIT_FREEZE)),
-            ("F6", lambda: self._step_opacity(-5)),
-            ("F7", lambda: self._step_opacity(5)),
+            ("F6", lambda: self.set_display_mode(DisplayMode.THERMAL_ONLY)),
             ("F8", self._cycle_palette),
             ("F9", self._toggle_hotspot),
             ("F10", self._toggle_grid),
@@ -346,6 +382,11 @@ class MainWindow(QMainWindow):
             ("Space", self.toggle_freeze),
             ("S", self.capture_screenshot),
             ("R", self.reset_zoom_pan),
+            ("-", lambda: self._step_opacity(-5)),
+            ("+", lambda: self._step_opacity(5)),
+            ("=", lambda: self._step_opacity(5)),
+            ("H", self.open_shortcuts_help),
+            ("?", self.open_shortcuts_help),
         ]:
             sc = QShortcut(QKeySequence(key), self)
             sc.setContext(Qt.ShortcutContext.WindowShortcut)
@@ -366,6 +407,7 @@ class MainWindow(QMainWindow):
         self.quick_before_btn.clicked.connect(self.capture_before_snapshot)
         self.quick_after_btn.clicked.connect(self.capture_after_snapshot)
         self.quick_report_btn.clicked.connect(self.open_report_dialog)
+        self.help_btn.clicked.connect(self.open_shortcuts_help)
         self.toggle_panel_btn.toggled.connect(self._toggle_side_panel)
 
         # Viewport -> State/Compositor
@@ -373,6 +415,7 @@ class MainWindow(QMainWindow):
         vp.zoom_pan_changed.connect(self._on_zoom_pan_changed)
         vp.pip_rect_changed.connect(self._on_pip_rect_changed)
         vp.roi_changed.connect(self._on_roi_changed)
+        vp.spot_pin_added.connect(self._on_spot_pin_added)
         vp.line_added.connect(self._on_line_added)
         vp.rect_added.connect(self._on_rect_added)
         vp.calibration_line_drawn.connect(self._on_calibration_line_drawn)
@@ -381,6 +424,11 @@ class MainWindow(QMainWindow):
 
         # Control Panel -> MainWindow
         cp.camera_selection_changed.connect(self._on_camera_selection_changed)
+        cp.camera_aspect_mode_changed.connect(self._on_camera_aspect_mode_changed)
+        cp.camera_transform_changed.connect(self._on_camera_transform_changed)
+        cp.camera_uvc_changed.connect(self._on_camera_uvc_changed)
+        cp.camera_driver_settings_requested.connect(self._open_microscope_driver_settings)
+        cp.camera_uvc_reset_requested.connect(self._reset_camera_uvc)
         cp.refresh_cameras_requested.connect(lambda: self._refresh_cameras(initial=False))
         cp.kiosk_mode_pref_changed.connect(self._on_kiosk_pref_changed)
         cp.demo_fault_toggled.connect(self._on_demo_fault_toggled)
@@ -405,12 +453,14 @@ class MainWindow(QMainWindow):
         cp.ruler_changed.connect(self._on_ruler_ui_changed)
         cp.tool_selected.connect(self._set_interaction_tool)
         cp.clear_measurements_requested.connect(self._clear_measurements)
+        cp.clear_spot_pins_requested.connect(self._clear_spot_pins)
 
         cp.capture_before_requested.connect(self.capture_before_snapshot)
         cp.capture_after_requested.connect(self.capture_after_snapshot)
         cp.screenshot_requested.connect(self.capture_screenshot)
         cp.record_toggled.connect(self._toggle_recording)
         cp.report_dialog_requested.connect(self.open_report_dialog)
+        cp.open_captures_folder_requested.connect(self._open_captures_folder)
 
         # Threads -> UI
         self.micro_thread.status_changed.connect(self._on_micro_status)
@@ -489,6 +539,16 @@ class MainWindow(QMainWindow):
                 if changed:
                     self.cfg_mgr.save()
 
+        if initial and not self._demo_forced and self.cfg.camera.microscope_safe_startup_1080p:
+            if (
+                self.cfg.camera.microscope_width != 1920
+                or self.cfg.camera.microscope_height != 1080
+                or self.cfg.camera.microscope_fps != 60
+            ):
+                self.cfg.camera.microscope_width = 1920
+                self.cfg.camera.microscope_height = 1080
+                self.cfg.camera.microscope_fps = 60
+
         self.control_panel.populate_cameras(devices, self.cfg)
 
         m_idx = (
@@ -520,6 +580,16 @@ class MainWindow(QMainWindow):
             vid_pid=self.cfg.camera.thermal_vid_pid,
             kiosk_strict=self._kiosk_mode and not self._demo_forced,
             exclude_indices={m_idx} if m_idx >= 0 else set(),
+        )
+        self.micro_thread.set_uvc_controls(
+            self.cfg.camera.microscope_brightness,
+            self.cfg.camera.microscope_exposure,
+            self.cfg.camera.microscope_powerline_hz,
+            contrast=self.cfg.camera.microscope_contrast,
+            saturation=self.cfg.camera.microscope_saturation,
+            sharpness=self.cfg.camera.microscope_sharpness,
+            wb_temp=self.cfg.camera.microscope_wb_temp,
+            apply_brightness=(self.cfg.camera.microscope_brightness != 0),
         )
         self._push_state_to_compositor()
 
@@ -575,6 +645,76 @@ class MainWindow(QMainWindow):
             kiosk_strict=self._kiosk_mode and not self._demo_forced,
             exclude_indices={micro_idx} if micro_idx >= 0 else set(),
         )
+
+    def _on_camera_aspect_mode_changed(self, mode: str) -> None:
+        self.cfg.camera.microscope_aspect_mode = str(mode or "fit")
+        self._sync_state_from_config()
+        self._push_state_to_compositor()
+        self.cfg_mgr.save()
+
+    def _on_camera_transform_changed(
+        self,
+        micro_h: bool,
+        micro_v: bool,
+        micro_rot: int,
+        thermal_h: bool,
+        thermal_v: bool,
+        thermal_rot: int,
+    ) -> None:
+        self.cfg.camera.microscope_flip_h = bool(micro_h)
+        self.cfg.camera.microscope_flip_v = bool(micro_v)
+        self.cfg.camera.microscope_rotation = int(micro_rot) % 360
+        self.cfg.camera.thermal_flip_h = bool(thermal_h)
+        self.cfg.camera.thermal_flip_v = bool(thermal_v)
+        self.cfg.camera.thermal_rotation = int(thermal_rot) % 360
+        self._sync_state_from_config()
+        self._push_state_to_compositor()
+        self.cfg_mgr.save()
+
+    def _on_camera_uvc_changed(self, uvc: dict) -> None:
+        cam = self.cfg.camera
+        cam.microscope_brightness = int(uvc.get("brightness", 0))
+        cam.microscope_exposure = int(uvc.get("exposure", 0))
+        cam.microscope_contrast = int(uvc.get("contrast", -1))
+        cam.microscope_saturation = int(uvc.get("saturation", -1))
+        cam.microscope_sharpness = int(uvc.get("sharpness", -1))
+        cam.microscope_wb_temp = int(uvc.get("wb_temp", 0))
+        cam.microscope_powerline_hz = int(uvc.get("powerline_hz", 50))
+        cam.microscope_safe_startup_1080p = bool(uvc.get("safe_startup_1080p", True))
+        self.micro_thread.set_uvc_controls(
+            cam.microscope_brightness,
+            cam.microscope_exposure,
+            cam.microscope_powerline_hz,
+            contrast=cam.microscope_contrast,
+            saturation=cam.microscope_saturation,
+            sharpness=cam.microscope_sharpness,
+            wb_temp=cam.microscope_wb_temp,
+            apply_brightness=True,
+        )
+        self.cfg_mgr.save()
+
+    def _open_microscope_driver_settings(self) -> None:
+        if self.cfg.camera.microscope_index == DEMO_MICROSCOPE_INDEX:
+            self.viewport.show_toast("Sürücü ayarları yalnızca fiziksel USB kamerada açılır")
+            return
+        self.micro_thread.open_driver_settings()
+        self.viewport.show_toast("DirectShow kamera ayarları açılıyor...")
+
+    def _reset_camera_uvc(self) -> None:
+        cam = self.cfg.camera
+        cam.microscope_brightness = 0
+        cam.microscope_exposure = 0
+        cam.microscope_contrast = -1
+        cam.microscope_saturation = -1
+        cam.microscope_sharpness = -1
+        cam.microscope_wb_temp = 0
+        cam.microscope_powerline_hz = 50
+        self.control_panel.load_config(self.cfg)
+        self.micro_thread.set_uvc_controls(
+            0, 0, 50, contrast=-1, saturation=-1, sharpness=-1, wb_temp=0, apply_brightness=True
+        )
+        self.cfg_mgr.save()
+        self.viewport.show_toast("Mikroskop UVC ayarları sıfırlandı")
 
     def _on_micro_device_rebound(self, dev: CameraDevice) -> None:
         if self.cfg.camera.microscope_index == DEMO_MICROSCOPE_INDEX:
@@ -690,11 +830,17 @@ class MainWindow(QMainWindow):
         th.opacity = cp.opacity_slider.value() / 100.0
         th.palette = cp.palette_combo.currentText()
         th.hotspot_enabled = cp.hotspot_chk.isChecked()
+        th.colorbar_enabled = cp.colorbar_chk.isChecked()
+        th.span_lock_enabled = cp.span_lock_chk.isChecked()
+        th.span_min_c = cp.span_min_spin.value()
+        th.span_max_c = cp.span_max_spin.value()
         th.emissivity = cp.emissivity_spin.value()
         th.ambient_c = cp.ambient_spin.value()
         th.offset_c = cp.offset_spin.value()
         th.alarm_enabled = cp.alarm_chk.isChecked()
         th.alarm_threshold_c = cp.alarm_spin.value()
+        th.alarm_sound_enabled = cp.alarm_sound_chk.isChecked()
+        th.alarm_auto_snapshot = cp.alarm_auto_snap_chk.isChecked()
         th.isotherm_enabled = cp.isotherm_chk.isChecked()
         th.isotherm_threshold_c = cp.isotherm_spin.value()
         th.msx_enabled = cp.msx_chk.isChecked()
@@ -848,6 +994,18 @@ class MainWindow(QMainWindow):
         self._state.roi_norm = roi_norm
         self._push_state_to_compositor()
 
+    def _on_spot_pin_added(self, nx: float, ny: float) -> None:
+        if len(self._state.spot_pins_norm) >= 8:
+            self._state.spot_pins_norm.pop(0)
+        self._state.spot_pins_norm.append((float(nx), float(ny)))
+        self._push_state_to_compositor()
+        self.viewport.show_toast(f"Sıcaklık pini P{len(self._state.spot_pins_norm)} eklendi", 1600)
+
+    def _clear_spot_pins(self) -> None:
+        self._state.spot_pins_norm.clear()
+        self._push_state_to_compositor()
+        self.viewport.show_toast("Sıcaklık pinleri temizlendi", 1500)
+
     def _on_line_added(self, p1n: tuple, p2n: tuple) -> None:
         self._state.lines_norm.append((p1n, p2n))
         self._push_state_to_compositor()
@@ -914,9 +1072,17 @@ class MainWindow(QMainWindow):
 
     def _on_micro_status(self, text: str, fps: float) -> None:
         self.sb_micro_lbl.setText(f"{text} | {fps:.1f} FPS")
+        if any(k in text for k in ("Boşta", "Bekleniyor", "Koptu")):
+            self.sb_micro_lbl.setStyleSheet("color:#F59E0B; font-weight:600; padding: 0 10px;")
+        else:
+            self.sb_micro_lbl.setStyleSheet("padding: 0 10px;")
 
     def _on_thermal_status(self, text: str, fps: float, _rad: bool) -> None:
         self.sb_therm_lbl.setText(f"{text} | {fps:.1f} FPS")
+        if any(k in text for k in ("Boşta", "Bekleniyor", "Koptu")):
+            self.sb_therm_lbl.setStyleSheet("color:#F59E0B; font-weight:600; padding: 0 10px;")
+        else:
+            self.sb_therm_lbl.setStyleSheet("padding: 0 10px;")
 
     def _on_frame_composed(self, qimage, meta: CompositeMeta) -> None:
         self.viewport.update_frame(qimage, meta)
@@ -942,7 +1108,22 @@ class MainWindow(QMainWindow):
             self.sb_alarm_lbl.setStyleSheet(
                 "background:#DC2626; color:#FFFFFF; font-weight:700; border-radius:3px;"
             )
+            now_mono = time.monotonic()
+            if self.cfg.thermal.alarm_sound_enabled and (now_mono - self._last_alarm_beep >= 2.0):
+                self._last_alarm_beep = now_mono
+                if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+                    try:
+                        import winsound
+
+                        winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+                    except Exception:
+                        QApplication.beep()
+            if self.cfg.thermal.alarm_auto_snapshot and not self._alarm_snap_taken_for_episode:
+                self._alarm_snap_taken_for_episode = True
+                snap_path = save_screenshot_png(meta.composed_bgr.copy())
+                self.viewport.show_toast(f"Alarm PNG kaydedildi: {snap_path.name}")
         else:
+            self._alarm_snap_taken_for_episode = False
             self.sb_alarm_lbl.setText("")
             self.sb_alarm_lbl.setStyleSheet("")
 
@@ -964,6 +1145,7 @@ class MainWindow(QMainWindow):
         self._before_snapshot = snap
         self.control_panel.set_before_status(snap[1], snap[2])
         self.statusBar().showMessage("Onarım Öncesi görsel hafızaya alındı.", 3000)
+        self.viewport.show_toast("Onarım Öncesi görsel yakalandı")
         return True
 
     def capture_after_snapshot(self) -> bool:
@@ -973,6 +1155,7 @@ class MainWindow(QMainWindow):
         self._after_snapshot = snap
         self.control_panel.set_after_status(snap[1], snap[2])
         self.statusBar().showMessage("Onarım Sonrası görsel hafızaya alındı.", 3000)
+        self.viewport.show_toast("Onarım Sonrası görsel yakalandı")
         return True
 
     def capture_screenshot(self) -> Optional[str]:
@@ -981,6 +1164,7 @@ class MainWindow(QMainWindow):
             return None
         path = save_screenshot_png(snap[0])
         self.statusBar().showMessage(f"PNG kaydedildi: {path.name}", 4000)
+        self.viewport.show_toast(f"Kaydedildi: {path.name}")
         return str(path)
 
     def _toggle_recording(self, active: bool) -> None:
@@ -1016,7 +1200,40 @@ class MainWindow(QMainWindow):
         self.sb_rec_lbl.setStyleSheet("color:#EF4444; font-weight:700;")
 
     def _on_video_stopped(self, path: str) -> None:
-        self.statusBar().showMessage(f"Video kaydedildi: {os.path.basename(path)}", 4000)
+        fname = os.path.basename(path)
+        self.statusBar().showMessage(f"Video kaydedildi: {fname}", 4000)
+        self.viewport.show_toast(f"Video kaydedildi: {fname}")
+
+    def _open_captures_folder(self) -> None:
+        try:
+            os.startfile(str(captures_dir()))
+        except Exception as exc:
+            QMessageBox.warning(self, "Klasör Açılamadı", str(exc))
+
+    def open_shortcuts_help(self) -> None:
+        help_text = (
+            "<b>Görüntüleme Modları</b><br>"
+            "• <b>F1</b>: Yan Yana (4K + Termal)<br>"
+            "• <b>F2</b>: Termal Bindirme (Overlay)<br>"
+            "• <b>F3</b>: PiP Pencere (Sürükle / Boyutlandır)<br>"
+            "• <b>F4</b>: Sadece 4K Mikroskop<br>"
+            "• <b>F5</b>: Referans / Canlı Kıyaslama<br>"
+            "• <b>F6</b>: Sadece Termal Kamera<br><br>"
+            "<b>Termal &amp; Görünüm</b><br>"
+            "• <b>- / +</b>: Termal opaklık (%5 azalt / artır)<br>"
+            "• <b>F8</b>: Termal renk paletini değiştir<br>"
+            "• <b>F9</b>: Otomatik Max/Min işaretçisi<br>"
+            "• <b>F10</b>: Milimetrik referans ızgara<br>"
+            "• <b>F11</b>: Tam ekran (Masaüstü modu)<br>"
+            "• <b>F12</b>: PDF Müşteri Tamir Raporu<br><br>"
+            "<b>Diğer İşlemler</b><br>"
+            "• <b>Space</b>: Görüntüyü dondur / devam et<br>"
+            "• <b>S</b>: Anlık PNG ekran görüntüsü<br>"
+            "• <b>R</b>: Zoom / Pan sıfırla (1.0x)<br>"
+            "• <b>Fare Tekerleği / Sağ Sürükle</b>: İmlece zoom &amp; kaydırma<br>"
+            "• <b>H / ?</b>: Bu kısayol kılavuzu"
+        )
+        QMessageBox.information(self, "ThermalScope Klavye Kısayolları", help_text)
 
     def open_report_dialog(self) -> None:
         def _save_defaults(company: str, tech: str, logo: str) -> None:

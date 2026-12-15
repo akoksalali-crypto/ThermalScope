@@ -248,12 +248,18 @@ class ThermalParser:
         )
 
     @staticmethod
+    def get_palette_lut(palette_name: str) -> np.ndarray:
+        """Return 256x1x3 uint8 BGR LUT for the requested palette name."""
+        return _PALETTE_LUTS.get(palette_name, _PALETTE_LUTS["Ironbow"])
+
+    @staticmethod
     def render_colormap(
         temp_c: Optional[np.ndarray],
         preview_bgr: np.ndarray,
         palette_name: str = "Ironbow",
         isotherm_enabled: bool = False,
         isotherm_threshold_c: float = 45.0,
+        manual_range: Optional[tuple[float, float]] = None,
     ) -> tuple[np.ndarray, Optional[np.ndarray]]:
         """Render colorized thermal BGR image and optional float32 isotherm alpha [0..1]."""
         lut = _PALETTE_LUTS.get(palette_name, _PALETTE_LUTS["Ironbow"])
@@ -263,8 +269,11 @@ class ThermalParser:
             colored = cv2.LUT(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), lut)
             return colored, None
 
-        t_min = float(np.nanmin(temp_c))
-        t_max = float(np.nanmax(temp_c))
+        if manual_range is not None and manual_range[1] > manual_range[0]:
+            t_min, t_max = float(manual_range[0]), float(manual_range[1])
+        else:
+            t_min = float(np.nanmin(temp_c))
+            t_max = float(np.nanmax(temp_c))
         span = max(t_max - t_min, 0.5)
         norm = np.clip((temp_c - t_min) / span * 255.0, 0.0, 255.0).astype(np.uint8)
         colored = cv2.LUT(cv2.cvtColor(norm, cv2.COLOR_GRAY2BGR), lut)

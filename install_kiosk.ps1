@@ -17,11 +17,16 @@ if ($Uninstall) {
     exit 0
 }
 
+$DesktopDir = [Environment]::GetFolderPath("Desktop")
+$DesktopTermalDir = Join-Path $DesktopDir "termal"
+$DesktopTermalExe = Join-Path $DesktopTermalDir "ThermalScope.exe"
+
 $Candidates = @()
 if ($ExePath) {
     $Candidates += $ExePath
 }
 $Candidates += @(
+    $DesktopTermalExe,
     (Join-Path $PSScriptRoot "ThermalScope.exe"),
     (Join-Path $PSScriptRoot "dist\ThermalScopeKiosk\ThermalScope.exe"),
     (Join-Path $PSScriptRoot "dist\ThermalScope\ThermalScope.exe"),
@@ -37,7 +42,7 @@ foreach ($cand in $Candidates) {
 }
 
 if (-not $ResolvedExe) {
-    throw "ThermalScope.exe bulunamadi. Once '.\build_exe.ps1 -Kiosk' ile derleyin veya -ExePath parametresi verin."
+    throw "ThermalScope.exe bulunamadi. '$DesktopTermalExe' konumuna yerlestirin, '.\build_exe.ps1 -Kiosk' ile derleyin veya -ExePath parametresi verin."
 }
 
 $Shell = New-Object -ComObject WScript.Shell
@@ -52,3 +57,4 @@ $Shortcut.Save()
 Write-Host "Kiosk otomatik baslatma kisayolu olusturuldu:" -ForegroundColor Green
 Write-Host "  Kisayol : $ShortcutPath"
 Write-Host "  Hedef   : `"$ResolvedExe`" --kiosk"
+Write-Host "  Calisma : $($Shortcut.WorkingDirectory)"

@@ -6,7 +6,7 @@ from enum import Enum
 import math
 from typing import Optional
 
-from PySide6.QtCore import QPoint, QRect, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPen, QWheelEvent
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
@@ -16,6 +16,7 @@ from core.compositor import CompositeMeta, DisplayMode
 class InteractionTool(str, Enum):
     NONE = "NONE"
     ROI = "ROI"
+    SPOT_PIN = "SPOT_PIN"
     RULER_LINE = "RULER_LINE"
     RULER_RECT = "RULER_RECT"
     RULER_CALIBRATE = "RULER_CALIBRATE"
@@ -29,6 +30,7 @@ class ViewportWidget(QWidget):
     zoom_pan_changed = Signal(float, float, float)  # zoom, pan_nx, pan_ny
     pip_rect_changed = Signal(list)  # [rx, ry, rw, rh]
     roi_changed = Signal(object)  # (nx0, ny0, nx1, ny1) or None
+    spot_pin_added = Signal(float, float)  # norm_x, norm_y
     line_added = Signal(tuple, tuple)  # (nx0, ny0), (nx1, ny1)
     rect_added = Signal(tuple, tuple)
     calibration_line_drawn = Signal(tuple, tuple)
@@ -66,6 +68,20 @@ class ViewportWidget(QWidget):
         self._hover_pos: Optional[QPoint] = None
         self._hover_temp_c: Optional[float] = None
         self._hover_is_delta: bool = False
+
+        self._toast_text: str = ""
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._clear_toast)
+
+    def show_toast(self, message: str, duration_ms: int = 2600) -> None:
+        self._toast_text = str(message)
+        self._toast_timer.start(max(500, int(duration_ms)))
+        self.update()
+
+    def _clear_toast(self) -> None:
+        self._toast_text = ""
+        self.update()
 
     def set_tool(self, tool: InteractionTool) -> None:
         self._tool = tool
@@ -186,6 +202,10 @@ class ViewportWidget(QWidget):
             return
 
         nx, ny = self._widget_to_norm(pos)
+
+        if self._tool == InteractionTool.SPOT_PIN:
+            self.spot_pin_added.emit(nx, ny)
+            return
 
         if self._tool == InteractionTool.HOMOGRAPHY_CALIBRATE and self._meta is not None:
             handles = self._meta.homography_handles_px
@@ -339,6 +359,7 @@ class ViewportWidget(QWidget):
                 Qt.AlignmentFlag.AlignCenter,
                 "Kamera akışı başlatılıyor...",
             )
+            self._draw_toast(p)
             return
 
         # Rubberband preview during interactive drag
@@ -367,3 +388,23 @@ class ViewportWidget(QWidget):
             p.setPen(QColor("#F8FAFC"))
             p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
             p.drawText(badge, Qt.AlignmentFlag.AlignCenter, txt)
+
+        self._draw_toast(p)
+
+    def _draw_toast(self, p: QPainter) -> None:
+        if not self._toast_text:
+            return
+        font = QFont("Segoe UI", 9, QFont.Weight.Bold)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(self._toast_text) + 28
+        th = 30
+        tx = max(12, (self.width() - tw) // 2)
+        ty = max(12, self.height() - th - 16)
+        box = QRect(tx, ty, tw, th)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setBrush(QColor(18, 22, 28, 230))
+        p.setPen(QPen(QColor("#F59E0B"), 1.5))
+        p.drawRoundedRect(box, 8, 8)
+        p.setPen(QColor("#F8FAFC"))
+        p.drawText(box, Qt.AlignmentFlag.AlignCenter, self._toast_text)
