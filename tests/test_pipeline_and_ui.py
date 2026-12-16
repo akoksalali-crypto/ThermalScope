@@ -354,3 +354,70 @@ def test_microscope_aspect_modes_fit_fill_stretch(tmp_path):
     )
     assert stretch_meta.composed_bgr[10, 320].mean() > 180
     assert stretch_meta.composed_bgr[360, 10][1] > 200    # green border preserved in stretch
+
+
+def test_uvc_step_sliders_and_debounce(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    import time
+    from PySide6.QtWidgets import QApplication
+    from ui.control_panel import ControlPanel
+
+    app = QApplication.instance() or QApplication([])
+    cp = ControlPanel()
+    emitted: list[dict] = []
+    cp.camera_uvc_changed.connect(emitted.append)
+
+    assert cp.brightness_slider.minimum() == -64
+    assert cp.brightness_slider.maximum() == 64
+    assert cp.exposure_slider.minimum() == -13
+    assert cp.exposure_slider.maximum() == 0
+    assert cp.contrast_slider.minimum() == -1
+    assert cp.contrast_slider.maximum() == 100
+    assert cp.saturation_slider.minimum() == -1
+    assert cp.sharpness_slider.minimum() == -1
+    assert cp.wb_temp_slider.minimum() == 2800
+    assert cp.wb_temp_slider.maximum() == 6500
+
+    # Contrast defaults to -1 ("Oto"); + steps to 0, - steps back to -1 ("Oto")
+    cp.contrast_slider.setValue(-1)
+    assert cp.contrast_lbl.text() == "Oto"
+    cp.contrast_plus_btn.click()
+    assert cp.contrast_slider.value() == 0
+    assert cp.contrast_lbl.text() == "0"
+    cp.contrast_minus_btn.click()
+    assert cp.contrast_slider.value() == -1
+    assert cp.contrast_lbl.text() == "Oto"
+
+    # Exposure +/- buttons
+    cp.exposure_slider.setValue(0)
+    assert cp.exposure_lbl.text() == "Oto"
+    cp.exposure_minus_btn.click()
+    assert cp.exposure_slider.value() == -1
+    assert cp.exposure_lbl.text() == "-1"
+
+    # Wait for debounce timer (~70ms) and verify payload
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and not emitted:
+        app.processEvents()
+        time.sleep(0.015)
+    assert len(emitted) >= 1
+    assert emitted[-1]["exposure"] == -1
+    assert emitted[-1]["contrast"] == -1
+
+    # White balance auto toggle immediately updates enabled state and wb_temp payload
+    emitted.clear()
+    cp.wb_auto_chk.setChecked(False)
+    app.processEvents()
+    assert cp.wb_temp_slider.isEnabled() is True
+    assert cp.wb_temp_lbl.text() == "4500K"
+    assert emitted[-1]["wb_temp"] == 4500
+
+    cp.wb_temp_plus_btn.click()
+    assert cp.wb_temp_slider.value() == 4600
+    assert cp.wb_temp_lbl.text() == "4600K"
+
+    cp.wb_auto_chk.setChecked(True)
+    app.processEvents()
+    assert cp.wb_temp_slider.isEnabled() is False
+    assert cp.wb_temp_lbl.text() == "Oto"
+    assert emitted[-1]["wb_temp"] == 0

@@ -33,6 +33,12 @@ class ReportData:
     after_image_bgr: Optional[np.ndarray] = None
     after_max_c: Optional[float] = None
     after_timestamp: str = ""
+    include_thermal_curve: bool = False
+    thermal_curve_image_bgr: Optional[np.ndarray] = None
+    curve_t0_c: Optional[float] = None
+    curve_peak_c: Optional[float] = None
+    curve_peak_rate_c_per_s: Optional[float] = None
+    curve_csv_text: str = ""
 
 
 def _sanitize_slug(value: str, fallback: str = "RAPOR") -> str:
@@ -100,16 +106,26 @@ def generate_repair_report_pdf(
 
     before_png: Path | None = None
     after_png: Path | None = None
+    curve_png: Path | None = None
     if data.before_image_bgr is not None:
         before_png = archive_dir / "before.png"
         _save_bgr_png(before_png, data.before_image_bgr)
     if data.after_image_bgr is not None:
         after_png = archive_dir / "after.png"
         _save_bgr_png(after_png, data.after_image_bgr)
+    if data.include_thermal_curve and data.thermal_curve_image_bgr is not None:
+        curve_png = archive_dir / "thermal_curve.png"
+        _save_bgr_png(curve_png, data.thermal_curve_image_bgr)
+    if data.include_thermal_curve and data.curve_csv_text:
+        (archive_dir / "thermal_curve.csv").write_text(
+            data.curve_csv_text, encoding="utf-8-sig"
+        )
 
     meta = asdict(data)
     meta.pop("before_image_bgr", None)
     meta.pop("after_image_bgr", None)
+    meta.pop("thermal_curve_image_bgr", None)
+    meta.pop("curve_csv_text", None)
     meta["generated_at"] = now.isoformat(timespec="seconds")
     meta["work_order_no"] = work_order
     (archive_dir / "report_meta.json").write_text(
@@ -261,12 +277,16 @@ def generate_repair_report_pdf(
     )
     cur_y += 14.5
 
+    has_curve = bool(
+        data.include_thermal_curve and curve_png is not None and curve_png.exists()
+    )
+
     # Side-by-side Before & After images
     gap = 6.0
     card_w = (content_w - gap) / 2.0
-    card_header_h = 8.0
-    img_box_h = 72.0
-    caption_h = 7.0
+    card_header_h = 7.0 if has_curve else 8.0
+    img_box_h = 52.0 if has_curve else 72.0
+    caption_h = 6.5 if has_curve else 7.0
     total_card_h = card_header_h + img_box_h + caption_h
 
     cards = [
@@ -326,13 +346,54 @@ def generate_repair_report_pdf(
         ts_part = f" ({ts})" if ts else ""
         pdf.cell(card_w - 4, 5.0, f"Tespit Edilen Max: {max_lbl}{ts_part}", align="C")
 
-    cur_y += total_card_h + 6.0
+    cur_y += total_card_h + (4.5 if has_curve else 6.0)
+
+    if has_curve and curve_png is not None and data.thermal_curve_image_bgr is not None:
+        curve_hdr_h = 6.5
+        curve_img_h = 42.0
+        total_curve_h = curve_hdr_h + curve_img_h
+
+        pdf.set_draw_color(*slate_border)
+        pdf.set_fill_color(255, 255, 255)
+        pdf.rect(margin_x, cur_y, content_w, total_curve_h, style="FD")
+
+        pdf.set_fill_color(30, 41, 59)
+        pdf.rect(margin_x, cur_y, content_w, curve_hdr_h, style="F")
+        pdf.set_xy(margin_x + 3, cur_y + 1.0)
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font("AppFont", "B", 8.5)
+        pdf.cell(78, 4.5, "SICAKLIK–ZAMAN ISINMA GRAFİĞİ")
+
+        t0_s = f"{data.curve_t0_c:.1f} °C" if data.curve_t0_c is not None else "-"
+        pk_s = f"{data.curve_peak_c:.1f} °C" if data.curve_peak_c is not None else "-"
+        rt_s = (
+            f"{data.curve_peak_rate_c_per_s:+.2f} °C/sn"
+            if data.curve_peak_rate_c_per_s is not None
+            else "-"
+        )
+        pdf.set_xy(margin_x + 80, cur_y + 1.0)
+        pdf.set_text_color(245, 190, 80)
+        pdf.set_font("AppFont", "B", 8.0)
+        pdf.cell(content_w - 83, 4.5, f"T0: {t0_s}  |  Tepe: {pk_s}  |  Max Hız: {rt_s}", align="R")
+
+        ch_px, cw_px = data.thermal_curve_image_bgr.shape[:2]
+        dx, dy, dw, dh = _fit_image_box(
+            cw_px,
+            ch_px,
+            margin_x + 2.0,
+            cur_y + curve_hdr_h + 1.5,
+            content_w - 4.0,
+            curve_img_h - 3.0,
+        )
+        pdf.image(str(curve_png), x=dx, y=dy, w=dw, h=dh)
+        cur_y += total_curve_h + 4.5
 
     # Technician Notes
+    notes_h = 24.0 if has_curve else 34.0
     pdf.set_fill_color(*light_fill)
     pdf.set_draw_color(*slate_border)
-    pdf.rect(margin_x, cur_y, content_w, 34.0, style="FD")
-    pdf.set_xy(margin_x + 3, cur_y + 2.5)
+    pdf.rect(margin_x, cur_y, content_w, notes_h, style="FD")
+    pdf.set_xy(margin_x + 3, cur_y + 2.0)
     pdf.set_text_color(*text_muted)
     pdf.set_font("AppFont", "B", 8.5)
     pdf.cell(content_w - 6, 5.0, "TEKNİSYEN NOTLARI VE ÖLÇÜM ÖZETİ", new_x="LMARGIN", new_y="NEXT")
@@ -340,21 +401,23 @@ def generate_repair_report_pdf(
     pdf.set_text_color(*text_dark)
     pdf.set_font("AppFont", "", 8.5)
     notes_txt = (data.technician_notes or "Ek not girilmedi.")[:480]
-    pdf.multi_cell(content_w - 6, 5.2, notes_txt)
+    pdf.multi_cell(content_w - 6, 4.8 if has_curve else 5.2, notes_txt)
 
-    cur_y += 40.0
+    cur_y += notes_h + (4.5 if has_curve else 6.0)
 
     # Signature blocks
+    sig_h = 22.0 if has_curve else 26.0
     sig_w = (content_w - 14.0) / 2.0
     pdf.set_draw_color(*slate_border)
-    pdf.rect(margin_x, cur_y, sig_w, 26.0, style="D")
-    pdf.rect(margin_x + sig_w + 14.0, cur_y, sig_w, 26.0, style="D")
+    pdf.rect(margin_x, cur_y, sig_w, sig_h, style="D")
+    pdf.rect(margin_x + sig_w + 14.0, cur_y, sig_w, sig_h, style="D")
 
+    sig_txt_y = cur_y + (15.0 if has_curve else 18.0)
     pdf.set_xy(margin_x + 3, cur_y + 2.5)
     pdf.set_text_color(*text_muted)
     pdf.set_font("AppFont", "B", 8.5)
     pdf.cell(sig_w - 6, 5.0, "Teknisyen Adı / İmza")
-    pdf.set_xy(margin_x + 3, cur_y + 18.0)
+    pdf.set_xy(margin_x + 3, sig_txt_y)
     pdf.set_text_color(*text_dark)
     pdf.set_font("AppFont", "", 8.5)
     pdf.cell(sig_w - 6, 5.0, data.technician or "______________________")
@@ -363,7 +426,7 @@ def generate_repair_report_pdf(
     pdf.set_text_color(*text_muted)
     pdf.set_font("AppFont", "B", 8.5)
     pdf.cell(sig_w - 6, 5.0, "Müşteri Teslim / Kaşe")
-    pdf.set_xy(margin_x + sig_w + 17.0, cur_y + 18.0)
+    pdf.set_xy(margin_x + sig_w + 17.0, sig_txt_y)
     pdf.set_text_color(*text_dark)
     pdf.set_font("AppFont", "", 8.5)
     pdf.cell(sig_w - 6, 5.0, data.customer_name or "______________________")

@@ -31,11 +31,15 @@ class ViewportWidget(QWidget):
     pip_rect_changed = Signal(list)  # [rx, ry, rw, rh]
     roi_changed = Signal(object)  # (nx0, ny0, nx1, ny1) or None
     spot_pin_added = Signal(float, float)  # norm_x, norm_y
+    reticle_pin_requested = Signal(float, float)  # source-normalized (src_nx, src_ny)
+    reticle_reset_requested = Signal()
     line_added = Signal(tuple, tuple)  # (nx0, ny0), (nx1, ny1)
     rect_added = Signal(tuple, tuple)
     calibration_line_drawn = Signal(tuple, tuple)
     homography_corner_moved = Signal(int, float, float)  # corner_idx, norm_x, norm_y
     cursor_telemetry = Signal(float, float, object)  # norm_x, norm_y, temp_c_or_None
+    alignment_drag_delta = Signal(float, float)  # dx_src_px, dy_src_px
+    alignment_scale_delta = Signal(float)  # delta_scale
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -56,6 +60,9 @@ class ViewportWidget(QWidget):
         self._panning = False
         self._pan_last_pos = QPoint()
 
+        self._align_dragging = False
+        self._align_last_pos = QPoint()
+
         self._pip_dragging = False
         self._pip_resizing = False
         self._pip_drag_offset = (0.0, 0.0)
@@ -73,6 +80,22 @@ class ViewportWidget(QWidget):
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self._clear_toast)
+
+        self._flash_alpha: float = 0.0
+        self._flash_timer = QTimer(self)
+        self._flash_timer.setInterval(24)
+        self._flash_timer.timeout.connect(self._tick_flash)
+
+    def trigger_flash(self) -> None:
+        self._flash_alpha = 0.48
+        self._flash_timer.start()
+        self.update()
+
+    def _tick_flash(self) -> None:
+        self._flash_alpha = max(0.0, self._flash_alpha - 0.08)
+        if self._flash_alpha <= 0.0:
+            self._flash_timer.stop()
+        self.update()
 
     def show_toast(self, message: str, duration_ms: int = 2600) -> None:
         self._toast_text = str(message)
@@ -163,6 +186,9 @@ class ViewportWidget(QWidget):
         delta = event.angleDelta().y()
         if delta == 0:
             return
+        if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+            self.alignment_scale_delta.emit(0.02 if delta > 0 else -0.02)
+            return
         factor = 1.18 if delta > 0 else (1.0 / 1.18)
         old_zoom = self._zoom
         new_zoom = max(1.0, min(8.0, old_zoom * factor))
@@ -192,6 +218,37 @@ class ViewportWidget(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         pos = event.position().toPoint()
+        ctrl_held = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        if ctrl_held and event.button() == Qt.MouseButton.RightButton:
+            self.reticle_reset_requested.emit()
+            return
+        if ctrl_held and event.button() == Qt.MouseButton.LeftButton:
+            nx, ny = self._widget_to_norm(pos)
+            mode = self._meta.display_mode if self._meta is not None else DisplayMode.OVERLAY
+            if mode == DisplayMode.SPLIT_SCREEN:
+                hx = (nx * 2.0) if nx < 0.5 else ((nx - 0.5) * 2.0)
+                half = 0.5 / max(1.0, self._zoom)
+                src_nx = max(0.0, min(1.0, self._pan_nx + (hx - 0.5) * (2.0 * half)))
+                src_ny = max(0.0, min(1.0, self._pan_ny + (ny - 0.5) * (2.0 * half)))
+            elif mode == DisplayMode.SPLIT_FREEZE:
+                hx = ((nx - 0.5) * 2.0) if nx >= 0.5 else (nx * 2.0)
+                half = 0.5 / max(1.0, self._zoom)
+                src_nx = max(0.0, min(1.0, self._pan_nx + (hx - 0.5) * (2.0 * half)))
+                src_ny = max(0.0, min(1.0, self._pan_ny + (ny - 0.5) * (2.0 * half)))
+            else:
+                half = 0.5 / max(1.0, self._zoom)
+                src_nx = max(0.0, min(1.0, self._pan_nx + (nx - 0.5) * (2.0 * half)))
+                src_ny = max(0.0, min(1.0, self._pan_ny + (ny - 0.5) * (2.0 * half)))
+            self.reticle_pin_requested.emit(src_nx, src_ny)
+            return
+
+        alt_held = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+        if alt_held and event.button() == Qt.MouseButton.LeftButton:
+            self._align_dragging = True
+            self._align_last_pos = pos
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+            return
+
         if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
             self._panning = True
             self._pan_last_pos = pos
@@ -267,6 +324,20 @@ class ViewportWidget(QWidget):
                 self.zoom_pan_changed.emit(self._zoom, self._pan_nx, self._pan_ny)
             return
 
+        if self._align_dragging:
+            dx_w = float(pos.x() - self._align_last_pos.x())
+            dy_w = float(pos.y() - self._align_last_pos.y())
+            self._align_last_pos = pos
+            r = self._draw_rect
+            if self._meta is not None and r.width() > 0 and r.height() > 0:
+                sx = self._meta.micro_src_w / (float(r.width()) * max(1.0, self._zoom))
+                sy = self._meta.micro_src_h / (float(r.height()) * max(1.0, self._zoom))
+            else:
+                sx = 1.0
+                sy = 1.0
+            self.alignment_drag_delta.emit(dx_w * sx, dy_w * sy)
+            return
+
         nx, ny = self._widget_to_norm(pos)
 
         if self._active_homography_idx is not None:
@@ -314,6 +385,11 @@ class ViewportWidget(QWidget):
             return
 
         if event.button() != Qt.MouseButton.LeftButton:
+            return
+
+        if self._align_dragging:
+            self._align_dragging = False
+            self.set_tool(self._tool)
             return
 
         self._pip_dragging = False
@@ -388,6 +464,12 @@ class ViewportWidget(QWidget):
             p.setPen(QColor("#F8FAFC"))
             p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
             p.drawText(badge, Qt.AlignmentFlag.AlignCenter, txt)
+
+        if self._flash_alpha > 0.0:
+            target_rect = self._draw_rect if not self._draw_rect.isEmpty() else self.rect()
+            p.fillRect(target_rect, QColor(255, 255, 255, int(round(self._flash_alpha * 255))))
+            p.setPen(QPen(QColor(245, 158, 11, int(round(min(1.0, self._flash_alpha * 2.0) * 255))), 3))
+            p.drawRect(target_rect.adjusted(1, 1, -2, -2))
 
         self._draw_toast(p)
 

@@ -14,6 +14,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -37,11 +38,12 @@ from core.camera_discovery import (
 from core.calibration import MetricRuler
 from core.capture_threads import MicroscopeThread, ThermalThread
 from core.compositor import CompositeMeta, CompositeState, CompositorThread, DisplayMode
-from core.config_manager import AlignmentProfile, ConfigManager, RulerProfile
+from core.config_manager import AlignmentProfile, ConfigManager, ReportDefaults, RulerProfile
 from core.media_recorder import VideoWriterThread, save_screenshot_png
 from core.thermal_parser import PALETTE_NAMES
 from ui.control_panel import ControlPanel
 from ui.report_dialog import RepairReportDialog
+from ui.thermal_curve_widget import ThermalCurvePanel
 from ui.viewport_widget import InteractionTool, ViewportWidget
 from utils.paths import captures_dir, is_frozen, project_root, reports_dir, resource_path
 from utils.system_power import prevent_display_sleep, run_system_power_command
@@ -78,7 +80,7 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._sleeping = False if self._kiosk_mode else bool(start_hidden)
         self._frozen = False
-        self._last_sparkline_push = 0.0
+        self._last_curve_push = 0.0
         self._last_alarm_beep = 0.0
         self._alarm_snap_taken_for_episode = False
 
@@ -106,6 +108,7 @@ class MainWindow(QMainWindow):
         # Discover cameras (default to Demo if forced or no physical cameras present)
         self._refresh_cameras(initial=True)
         self.control_panel.load_config(self.cfg)
+        self._refresh_status_lens_combo()
         self.viewport.set_pip_rect_norm(self.cfg.pip_rect_norm)
 
         # Recording timer
@@ -151,6 +154,10 @@ class MainWindow(QMainWindow):
         self._state.isotherm_threshold_c = th.isotherm_threshold_c
         self._state.msx_enabled = th.msx_enabled
         self._state.msx_strength = th.msx_strength
+        self._state.reticle_enabled = bool(th.reticle_enabled)
+        self._state.reticle_sample_size = int(th.reticle_sample_size)
+        self._state.peak_hold_enabled = bool(th.peak_hold_enabled)
+        self._state.peak_hold_decay_sec = float(th.peak_hold_decay_sec)
         self._state.colorbar_enabled = th.colorbar_enabled
         self._state.span_lock_enabled = th.span_lock_enabled
         self._state.span_min_c = th.span_min_c
@@ -195,6 +202,12 @@ class MainWindow(QMainWindow):
             grid_spacing_mm=self._state.grid_spacing_mm,
             roi_norm=self._state.roi_norm,
             spot_pins_norm=list(self._state.spot_pins_norm),
+            reticle_enabled=self._state.reticle_enabled,
+            reticle_pinned=self._state.reticle_pinned,
+            reticle_pos_norm=self._state.reticle_pos_norm,
+            reticle_sample_size=self._state.reticle_sample_size,
+            peak_hold_enabled=self._state.peak_hold_enabled,
+            peak_hold_decay_sec=self._state.peak_hold_decay_sec,
             lines_norm=list(self._state.lines_norm),
             rects_norm=list(self._state.rects_norm),
             calibration_line_norm=self._state.calibration_line_norm,
@@ -222,56 +235,72 @@ class MainWindow(QMainWindow):
         top_bar = QFrame()
         top_bar.setObjectName("TopToolbar")
         top_bar.setFixedHeight(44)
-        top_bar.setStyleSheet("QPushButton { padding: 4px 7px; }")
+        top_bar.setStyleSheet("QPushButton { padding: 4px 5px; }")
         tlay = QHBoxLayout(top_bar)
-        tlay.setContentsMargins(8, 4, 8, 4)
-        tlay.setSpacing(4)
+        tlay.setContentsMargins(6, 4, 6, 4)
+        tlay.setSpacing(3)
 
         brand = QLabel("THERMALSCOPE")
         brand.setStyleSheet("color:#F59E0B; font-weight:800; font-size:13px; letter-spacing:0.6px;")
         tlay.addWidget(brand)
-        tlay.addSpacing(8)
+        tlay.addSpacing(2)
 
         self.top_mode_btns: dict[DisplayMode, QPushButton] = {}
         for mode, lbl, tip in [
-            (DisplayMode.SPLIT_SCREEN, "F1 Yan Yana", "4K Mikroskop ve Termal yan yana (F1)"),
-            (DisplayMode.OVERLAY, "F2 Bindirme", "Termal katmanı 4K üzerine bindir (F2)"),
-            (DisplayMode.PIP, "F3 PiP", "Resim içinde resim penceresi (F3)"),
-            (DisplayMode.MICROSCOPE_ONLY, "F4 4K", "Sadece 4K mikroskop görüntüsü (F4)"),
-            (DisplayMode.SPLIT_FREEZE, "F5 Kıyas", "Referans kart ile canlı kart kıyası (F5)"),
-            (DisplayMode.THERMAL_ONLY, "F6 Termal", "Sadece termal kamera görüntüsü (F6)"),
+            (DisplayMode.MICROSCOPE_ONLY, "F1 4K", "Sadece 4K mikroskop görüntüsü (F1)"),
+            (DisplayMode.THERMAL_ONLY, "F2 Termal", "Sadece termal kamera görüntüsü (F2)"),
+            (DisplayMode.SPLIT_SCREEN, "F3 Yan Yana", "4K Mikroskop ve Termal yan yana (F3)"),
+            (DisplayMode.PIP, "F4 PiP", "Resim içinde resim penceresi (F4)"),
+            (DisplayMode.OVERLAY, "F5 Bindirme", "Termal katmanı 4K üzerine bindir (F5)"),
+            (DisplayMode.SPLIT_FREEZE, "F6 Kıyas", "Referans kart ile canlı kart kıyası (F6)"),
         ]:
             b = QPushButton(lbl)
             b.setCheckable(True)
+            b.setChecked(mode == self._state.display_mode)
             b.setToolTip(tip)
             b.clicked.connect(lambda _c, m=mode: self.set_display_mode(m))
             tlay.addWidget(b)
             self.top_mode_btns[mode] = b
 
+        self.split_ref_btn = QPushButton("F7 Referans")
+        self.split_ref_btn.setObjectName("CyanBtn")
+        self.split_ref_btn.setToolTip("Kıyaslama için canlı karttan referans karesi al (F7)")
+        self.split_ref_btn.clicked.connect(self._capture_split_freeze_ref)
+        tlay.addWidget(self.split_ref_btn)
+
         tlay.addStretch(1)
 
-        self.freeze_btn = QPushButton("Dondur (Space)")
+        self.freeze_btn = QPushButton("Dondur")
         self.freeze_btn.setCheckable(True)
         self.freeze_btn.setToolTip("Canlı görüntüyü dondur / devam ettir (Space)")
+        self.reticle_btn = QPushButton("Artı (C)")
+        self.reticle_btn.setCheckable(True)
+        self.reticle_btn.setChecked(bool(self.cfg.thermal.reticle_enabled))
+        self.reticle_btn.setToolTip("Merkez hedefleme artısını aç / kapat (C)")
+        self.curve_btn = QPushButton("Grafik (G)")
+        self.curve_btn.setCheckable(True)
+        self.curve_btn.setToolTip("Canlı sıcaklık-zaman grafiği panelini aç / gizle (G)")
         self.zoom_lbl = QLabel("Zoom: 1.0x")
-        self.zoom_lbl.setStyleSheet("color:#06B6D4; font-weight:700; padding:0 6px;")
+        self.zoom_lbl.setStyleSheet("color:#06B6D4; font-weight:700; padding:0 4px;")
         self.reset_zoom_btn = QPushButton("1.0x (R)")
         self.reset_zoom_btn.setToolTip("Dijital yakınlaştırmayı sıfırla (R)")
         self.quick_before_btn = QPushButton("Öncesi")
         self.quick_before_btn.setToolTip("Rapor için onarım öncesi görseli yakala")
         self.quick_after_btn = QPushButton("Sonrası")
         self.quick_after_btn.setToolTip("Rapor için onarım sonrası görseli yakala")
-        self.quick_report_btn = QPushButton("PDF Rapor (F12)")
+        self.quick_report_btn = QPushButton("PDF (F12)")
         self.quick_report_btn.setObjectName("AccentBtn")
         self.quick_report_btn.setToolTip("PDF müşteri tamir raporu oluştur (F12)")
         self.help_btn = QPushButton("?")
-        self.help_btn.setFixedWidth(28)
+        self.help_btn.setFixedWidth(26)
         self.help_btn.setToolTip("Klavye Kısayolları (H / ?)")
-        self.toggle_panel_btn = QPushButton("Paneli Gizle")
+        self.toggle_panel_btn = QPushButton("Panel")
         self.toggle_panel_btn.setCheckable(True)
         self.toggle_panel_btn.setToolTip("Sağ ayar panelini gizle / göster")
 
         tlay.addWidget(self.freeze_btn)
+        tlay.addWidget(self.reticle_btn)
+        tlay.addWidget(self.curve_btn)
         tlay.addWidget(self.zoom_lbl)
         tlay.addWidget(self.reset_zoom_btn)
         tlay.addWidget(self.quick_before_btn)
@@ -289,12 +318,15 @@ class MainWindow(QMainWindow):
         self.kiosk_shutdown_btn: Optional[QPushButton] = None
         self.kiosk_exit_btn: Optional[QPushButton] = None
         if self._kiosk_mode:
-            self.kiosk_reboot_btn = QPushButton("Yeniden Başlat")
+            self.kiosk_reboot_btn = QPushButton("Y. Başlat")
+            self.kiosk_reboot_btn.setToolTip("Mini PC'yi yeniden başlat")
             self.kiosk_reboot_btn.clicked.connect(lambda: self._confirm_system_power("restart"))
-            self.kiosk_shutdown_btn = QPushButton("Sistemi Kapat")
+            self.kiosk_shutdown_btn = QPushButton("Kapat")
+            self.kiosk_shutdown_btn.setToolTip("Mini PC'yi güvenli kapat")
             self.kiosk_shutdown_btn.setObjectName("DangerBtn")
             self.kiosk_shutdown_btn.clicked.connect(lambda: self._confirm_system_power("shutdown"))
             self.kiosk_exit_btn = QPushButton("Masaüstü")
+            self.kiosk_exit_btn.setToolTip("Kiosk modundan çıkıp masaüstüne dön (Ctrl+Shift+Alt+X)")
             self.kiosk_exit_btn.clicked.connect(self._exit_kiosk_to_desktop)
             tlay.addWidget(self.kiosk_reboot_btn)
             tlay.addWidget(self.kiosk_shutdown_btn)
@@ -308,10 +340,26 @@ class MainWindow(QMainWindow):
         body_hbox.setSpacing(6)
 
         self.viewport = ViewportWidget()
+        self.thermal_curve_panel = ThermalCurvePanel()
+        self.thermal_curve_panel.set_window_sec(self.cfg.thermal.curve_window_sec)
+        self.thermal_curve_panel.set_auto_trigger(self.cfg.thermal.curve_auto_trigger)
+        self.thermal_curve_panel.set_alarm_threshold(
+            self.cfg.thermal.alarm_threshold_c, self.cfg.thermal.alarm_enabled
+        )
+        curve_vis = False if self._kiosk_mode else bool(self.cfg.thermal.curve_panel_visible)
+        self.thermal_curve_panel.setVisible(curve_vis)
+        self.curve_btn.setChecked(curve_vis)
+
         self.control_panel = ControlPanel()
         self.kiosk_edge_toggle_btn: Optional[QPushButton] = None
 
-        body_hbox.addWidget(self.viewport, 1)
+        left_vbox = QVBoxLayout()
+        left_vbox.setContentsMargins(0, 0, 0, 0)
+        left_vbox.setSpacing(4)
+        left_vbox.addWidget(self.viewport, 1)
+        left_vbox.addWidget(self.thermal_curve_panel, 0)
+
+        body_hbox.addLayout(left_vbox, 1)
         if self._kiosk_mode:
             self.kiosk_edge_toggle_btn = QPushButton("◀\nA\nY\nA\nR")
             self.kiosk_edge_toggle_btn.setFixedWidth(28)
@@ -331,11 +379,26 @@ class MainWindow(QMainWindow):
         if self._kiosk_mode:
             self.control_panel.setVisible(False)
             self.toggle_panel_btn.setChecked(True)
-            self.toggle_panel_btn.setText("Paneli Göster")
+            self.toggle_panel_btn.setText("Panel")
 
         # Status bar
         sb = QStatusBar()
         self.setStatusBar(sb)
+        lens_lbl = QLabel("Lens:")
+        lens_lbl.setStyleSheet("padding-left: 6px; color: #94A3B8; font-weight: 600;")
+        self.sb_lens_combo = QComboBox()
+        self.sb_lens_combo.setFixedHeight(22)
+        self.sb_lens_combo.setMinimumWidth(110)
+        self.sb_lens_combo.setMaximumWidth(155)
+        self.sb_lens_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.sb_lens_combo.setToolTip(
+            "Aktif lens profili (Cetvel ve eşleşen Hizalama profilini tek tıkla değiştirir)"
+        )
+        sb.addWidget(lens_lbl)
+        sb.addWidget(self.sb_lens_combo)
+
         self.sb_micro_lbl = QLabel("Mikroskop: -")
         self.sb_therm_lbl = QLabel("Termal: -")
         self.sb_cursor_lbl = QLabel("İmleç: -")
@@ -361,12 +424,13 @@ class MainWindow(QMainWindow):
 
     def _bind_shortcuts(self) -> None:
         bindings = [
-            ("F1", lambda: self.set_display_mode(DisplayMode.SPLIT_SCREEN)),
-            ("F2", lambda: self.set_display_mode(DisplayMode.OVERLAY)),
-            ("F3", lambda: self.set_display_mode(DisplayMode.PIP)),
-            ("F4", lambda: self.set_display_mode(DisplayMode.MICROSCOPE_ONLY)),
-            ("F5", lambda: self.set_display_mode(DisplayMode.SPLIT_FREEZE)),
-            ("F6", lambda: self.set_display_mode(DisplayMode.THERMAL_ONLY)),
+            ("F1", lambda: self.set_display_mode(DisplayMode.MICROSCOPE_ONLY)),
+            ("F2", lambda: self.set_display_mode(DisplayMode.THERMAL_ONLY)),
+            ("F3", lambda: self.set_display_mode(DisplayMode.SPLIT_SCREEN)),
+            ("F4", lambda: self.set_display_mode(DisplayMode.PIP)),
+            ("F5", lambda: self.set_display_mode(DisplayMode.OVERLAY)),
+            ("F6", lambda: self.set_display_mode(DisplayMode.SPLIT_FREEZE)),
+            ("F7", self._capture_split_freeze_ref),
             ("F8", self._cycle_palette),
             ("F9", self._toggle_hotspot),
             ("F10", self._toggle_grid),
@@ -380,6 +444,10 @@ class MainWindow(QMainWindow):
 
         for key, fn in [
             ("Space", self.toggle_freeze),
+            ("C", self._toggle_reticle),
+            ("P", self._toggle_peak_hold),
+            ("G", self._toggle_curve_panel),
+            ("M", self._add_curve_marker),
             ("S", self.capture_screenshot),
             ("R", self.reset_zoom_pan),
             ("-", lambda: self._step_opacity(-5)),
@@ -403,6 +471,8 @@ class MainWindow(QMainWindow):
 
         # Toolbar
         self.freeze_btn.toggled.connect(self.set_frozen)
+        self.reticle_btn.toggled.connect(self._set_reticle_enabled)
+        self.curve_btn.toggled.connect(self._set_curve_panel_visible)
         self.reset_zoom_btn.clicked.connect(self.reset_zoom_pan)
         self.quick_before_btn.clicked.connect(self.capture_before_snapshot)
         self.quick_after_btn.clicked.connect(self.capture_after_snapshot)
@@ -416,11 +486,16 @@ class MainWindow(QMainWindow):
         vp.pip_rect_changed.connect(self._on_pip_rect_changed)
         vp.roi_changed.connect(self._on_roi_changed)
         vp.spot_pin_added.connect(self._on_spot_pin_added)
+        vp.reticle_pin_requested.connect(self._pin_reticle)
+        vp.reticle_reset_requested.connect(self._reset_reticle)
         vp.line_added.connect(self._on_line_added)
         vp.rect_added.connect(self._on_rect_added)
         vp.calibration_line_drawn.connect(self._on_calibration_line_drawn)
         vp.homography_corner_moved.connect(self._on_homography_corner_moved)
         vp.cursor_telemetry.connect(self._on_cursor_telemetry)
+        vp.alignment_drag_delta.connect(self._on_alignment_drag_delta)
+        vp.alignment_scale_delta.connect(self._on_alignment_scale_delta)
+        self.sb_lens_combo.currentTextChanged.connect(self._on_status_lens_changed)
 
         # Control Panel -> MainWindow
         cp.camera_selection_changed.connect(self._on_camera_selection_changed)
@@ -429,15 +504,20 @@ class MainWindow(QMainWindow):
         cp.camera_uvc_changed.connect(self._on_camera_uvc_changed)
         cp.camera_driver_settings_requested.connect(self._open_microscope_driver_settings)
         cp.camera_uvc_reset_requested.connect(self._reset_camera_uvc)
+        cp.uvc_preset_applied.connect(self._on_uvc_preset_applied)
         cp.refresh_cameras_requested.connect(lambda: self._refresh_cameras(initial=False))
         cp.kiosk_mode_pref_changed.connect(self._on_kiosk_pref_changed)
         cp.demo_fault_toggled.connect(self._on_demo_fault_toggled)
-        cp.display_mode_requested.connect(self.set_display_mode)
-        cp.split_freeze_capture_requested.connect(self._capture_split_freeze_ref)
 
         cp.thermal_params_changed.connect(self._on_thermal_params_changed)
         cp.delta_capture_requested.connect(self._capture_delta_baseline)
         cp.delta_clear_requested.connect(self._clear_delta_baseline)
+        cp.reticle_reset_requested.connect(self._reset_reticle)
+        cp.peak_hold_reset_requested.connect(self._reset_peak_hold)
+        cp.curve_panel_toggled.connect(self._set_curve_panel_visible)
+
+        self.thermal_curve_panel.window_changed.connect(self._on_curve_window_changed)
+        self.thermal_curve_panel.auto_trigger_changed.connect(self._on_curve_auto_trigger_changed)
 
         cp.alignment_changed.connect(self._on_alignment_ui_changed)
         cp.alignment_save_requested.connect(self._save_alignment_config)
@@ -754,13 +834,13 @@ class MainWindow(QMainWindow):
         self.cfg.display_mode = mode.value
         for m, btn in self.top_mode_btns.items():
             btn.setChecked(m == mode)
-        self.control_panel.set_active_mode_button(mode)
         self._push_state_to_compositor()
         self.cfg_mgr.save()
 
     def _capture_split_freeze_ref(self) -> None:
         if self.compositor_thread.capture_split_freeze_reference():
             self.set_display_mode(DisplayMode.SPLIT_FREEZE)
+            self.viewport.show_toast("Kıyaslama referans karesi alındı")
 
     def _step_opacity(self, delta_pct: int) -> None:
         cur = self.control_panel.opacity_slider.value()
@@ -790,7 +870,7 @@ class MainWindow(QMainWindow):
 
     def _toggle_side_panel(self, hidden: bool) -> None:
         self.control_panel.setVisible(not hidden)
-        self.toggle_panel_btn.setText("Paneli Göster" if hidden else "Paneli Gizle")
+        self.toggle_panel_btn.setText("Panel" if hidden else "Panel")
         if self.kiosk_edge_toggle_btn is not None:
             self.kiosk_edge_toggle_btn.setText(
                 "◀\nA\nY\nA\nR" if hidden else "▶\nG\nİ\nZ\nL\nE"
@@ -802,7 +882,70 @@ class MainWindow(QMainWindow):
     def set_frozen(self, frozen: bool) -> None:
         self._frozen = bool(frozen)
         self.compositor_thread.set_frozen(self._frozen)
-        self.freeze_btn.setText("Devam (Space)" if self._frozen else "Dondur (Space)")
+        self.thermal_curve_panel.set_external_paused(self._frozen or self._sleeping)
+        self.freeze_btn.setText("Devam" if self._frozen else "Dondur")
+
+    def _toggle_reticle(self) -> None:
+        self._set_reticle_enabled(not self._state.reticle_enabled)
+
+    def _set_reticle_enabled(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        self.cfg.thermal.reticle_enabled = flag
+        self._state.reticle_enabled = flag
+        self.reticle_btn.blockSignals(True)
+        self.reticle_btn.setChecked(flag)
+        self.reticle_btn.blockSignals(False)
+        self.control_panel.reticle_chk.blockSignals(True)
+        self.control_panel.reticle_chk.setChecked(flag)
+        self.control_panel.reticle_chk.blockSignals(False)
+        self._push_state_to_compositor()
+        self.cfg_mgr.save()
+
+    def _pin_reticle(self, src_nx: float, src_ny: float) -> None:
+        self._state.reticle_pinned = True
+        self._state.reticle_pos_norm = (
+            max(0.0, min(1.0, float(src_nx))),
+            max(0.0, min(1.0, float(src_ny))),
+        )
+        if not self._state.reticle_enabled:
+            self._set_reticle_enabled(True)
+        else:
+            self._push_state_to_compositor()
+        self.viewport.show_toast("Hedef kilitlendi (Ctrl+Sağ Tık: Merkeze Sıfırla)")
+
+    def _reset_reticle(self) -> None:
+        self._state.reticle_pinned = False
+        self._state.reticle_pos_norm = (0.5, 0.5)
+        self._push_state_to_compositor()
+        self.viewport.show_toast("Hedef ekran merkezine sıfırlandı")
+
+    def _toggle_curve_panel(self) -> None:
+        self._set_curve_panel_visible(not self.thermal_curve_panel.isVisible())
+
+    def _set_curve_panel_visible(self, visible: bool) -> None:
+        flag = bool(visible)
+        self.thermal_curve_panel.setVisible(flag)
+        self.curve_btn.blockSignals(True)
+        self.curve_btn.setChecked(flag)
+        self.curve_btn.blockSignals(False)
+        self.control_panel.curve_panel_chk.blockSignals(True)
+        self.control_panel.curve_panel_chk.setChecked(flag)
+        self.control_panel.curve_panel_chk.blockSignals(False)
+        if not self._kiosk_mode:
+            self.cfg.thermal.curve_panel_visible = flag
+            self.cfg_mgr.save()
+
+    def _add_curve_marker(self) -> None:
+        self.thermal_curve_panel.add_marker("Voltaj")
+        self.viewport.show_toast("Grafiğe olay işareti eklendi (Voltaj)")
+
+    def _on_curve_window_changed(self, seconds: int) -> None:
+        self.cfg.thermal.curve_window_sec = 120 if int(seconds) >= 120 else 60
+        self.cfg_mgr.save()
+
+    def _on_curve_auto_trigger_changed(self, enabled: bool) -> None:
+        self.cfg.thermal.curve_auto_trigger = bool(enabled)
+        self.cfg_mgr.save()
 
     def reset_zoom_pan(self) -> None:
         self._state.digital_zoom = 1.0
@@ -830,11 +973,13 @@ class MainWindow(QMainWindow):
         th.opacity = cp.opacity_slider.value() / 100.0
         th.palette = cp.palette_combo.currentText()
         th.hotspot_enabled = cp.hotspot_chk.isChecked()
+        th.reticle_enabled = cp.reticle_chk.isChecked()
+        th.reticle_sample_size = int(cp.reticle_sample_combo.currentData() or 3)
         th.colorbar_enabled = cp.colorbar_chk.isChecked()
         th.span_lock_enabled = cp.span_lock_chk.isChecked()
         th.span_min_c = cp.span_min_spin.value()
         th.span_max_c = cp.span_max_spin.value()
-        th.emissivity = cp.emissivity_spin.value()
+        th.emissivity = cp.emissivity_slider.value() / 100.0
         th.ambient_c = cp.ambient_spin.value()
         th.offset_c = cp.offset_spin.value()
         th.alarm_enabled = cp.alarm_chk.isChecked()
@@ -845,9 +990,35 @@ class MainWindow(QMainWindow):
         th.isotherm_threshold_c = cp.isotherm_spin.value()
         th.msx_enabled = cp.msx_chk.isChecked()
         th.msx_strength = cp.msx_slider.value() / 100.0
+        th.peak_hold_enabled = cp.peak_hold_chk.isChecked()
+        decay_val = cp.peak_hold_decay_combo.currentData()
+        th.peak_hold_decay_sec = float(decay_val) if decay_val is not None else 10.0
 
         self._sync_state_from_config()
+        self.reticle_btn.blockSignals(True)
+        self.reticle_btn.setChecked(bool(th.reticle_enabled))
+        self.reticle_btn.blockSignals(False)
+        self.thermal_curve_panel.set_alarm_threshold(th.alarm_threshold_c, th.alarm_enabled)
         self._push_state_to_compositor()
+
+    def _on_uvc_preset_applied(self, name: str) -> None:
+        self.viewport.show_toast(f"Işık modu: {name}")
+        self.statusBar().showMessage(f"UVC ışık modu uygulandı: {name}", 3000)
+
+    def _toggle_peak_hold(self) -> None:
+        flag = not self.cfg.thermal.peak_hold_enabled
+        self.cfg.thermal.peak_hold_enabled = flag
+        self.control_panel.peak_hold_chk.blockSignals(True)
+        self.control_panel.peak_hold_chk.setChecked(flag)
+        self.control_panel.peak_hold_chk.blockSignals(False)
+        self._sync_state_from_config()
+        self._push_state_to_compositor()
+        self.cfg_mgr.save()
+        self.viewport.show_toast("Tepe Tut (Peak Hold) AÇIK" if flag else "Tepe Tut (Peak Hold) KAPALI")
+
+    def _reset_peak_hold(self) -> None:
+        self.compositor_thread.reset_peak_hold()
+        self.viewport.show_toast("Tepe Tut izi sıfırlandı")
 
     def _capture_delta_baseline(self) -> None:
         if self.compositor_thread.capture_delta_baseline():
@@ -861,14 +1032,41 @@ class MainWindow(QMainWindow):
         cp = self.control_panel
         prof = self.cfg.current_alignment()
         prof.mode = str(cp.align_mode_combo.currentData() or "affine")
-        prof.offset_x = float(cp.align_x_spin.value())
-        prof.offset_y = float(cp.align_y_spin.value())
-        prof.scale = float(cp.align_scale_spin.value())
-        prof.rotation_deg = float(cp.align_rot_spin.value())
+        prof.offset_x = float(cp.align_x_slider.value())
+        prof.offset_y = float(cp.align_y_slider.value())
+        prof.scale = float(cp.align_scale_slider.value()) / 100.0
+        prof.rotation_deg = float(cp.align_rot_slider.value()) / 2.0
         prof.flip_h = cp.flip_h_chk.isChecked()
         prof.flip_v = cp.flip_v_chk.isChecked()
         self._state.alignment = prof
         self._push_state_to_compositor()
+
+    def _on_alignment_drag_delta(self, dx_px: float, dy_px: float) -> None:
+        prof = self.cfg.current_alignment()
+        if prof.mode != "affine":
+            prof.mode = "affine"
+        prof.offset_x = max(-400.0, min(400.0, prof.offset_x + float(dx_px)))
+        prof.offset_y = max(-400.0, min(400.0, prof.offset_y + float(dy_px)))
+        self._state.alignment = prof
+        self.control_panel.set_alignment_fields_silent(prof)
+        self._push_state_to_compositor()
+        self.statusBar().showMessage(
+            f"Hizalama: X={prof.offset_x:.0f} px, Y={prof.offset_y:.0f} px, Ölçek={prof.scale:.2f}x",
+            2500,
+        )
+
+    def _on_alignment_scale_delta(self, d_scale: float) -> None:
+        prof = self.cfg.current_alignment()
+        if prof.mode != "affine":
+            prof.mode = "affine"
+        prof.scale = round(max(0.20, min(3.00, prof.scale + float(d_scale))), 2)
+        self._state.alignment = prof
+        self.control_panel.set_alignment_fields_silent(prof)
+        self._push_state_to_compositor()
+        self.statusBar().showMessage(
+            f"Hizalama: X={prof.offset_x:.0f} px, Y={prof.offset_y:.0f} px, Ölçek={prof.scale:.2f}x",
+            2500,
+        )
 
     def _save_alignment_config(self) -> None:
         self.cfg_mgr.save()
@@ -939,11 +1137,36 @@ class MainWindow(QMainWindow):
             self._state.alignment = prof
             self._push_state_to_compositor()
 
+    def _refresh_status_lens_combo(self) -> None:
+        self.sb_lens_combo.blockSignals(True)
+        try:
+            self.sb_lens_combo.clear()
+            for name in self.cfg.ruler_profiles:
+                self.sb_lens_combo.addItem(name)
+            self.sb_lens_combo.setCurrentText(self.cfg.active_ruler_profile)
+        finally:
+            self.sb_lens_combo.blockSignals(False)
+
+    def _on_status_lens_changed(self, name: str) -> None:
+        if not name or name not in self.cfg.ruler_profiles:
+            return
+        self.cfg.active_ruler_profile = name
+        matched_align = name in self.cfg.alignment_profiles
+        if matched_align:
+            self.cfg.active_alignment_profile = name
+        self._sync_state_from_config()
+        self.control_panel.load_config(self.cfg)
+        self._push_state_to_compositor()
+        self.cfg_mgr.save()
+        msg = f"Lens + Hizalama: {name}" if matched_align else f"Lens profili: {name}"
+        self.viewport.show_toast(msg)
+
     def _select_ruler_profile(self, name: str) -> None:
         if name in self.cfg.ruler_profiles:
             self.cfg.active_ruler_profile = name
             self._sync_state_from_config()
             self.control_panel.load_config(self.cfg)
+            self._refresh_status_lens_combo()
             self._push_state_to_compositor()
 
     def _add_ruler_profile(self) -> None:
@@ -962,6 +1185,7 @@ class MainWindow(QMainWindow):
             self.cfg.active_ruler_profile = clean
             self.cfg_mgr.save()
             self.control_panel.load_config(self.cfg)
+            self._refresh_status_lens_combo()
             self._push_state_to_compositor()
 
     def _delete_ruler_profile(self) -> None:
@@ -972,6 +1196,7 @@ class MainWindow(QMainWindow):
         self.cfg.active_ruler_profile = next(iter(self.cfg.ruler_profiles))
         self.cfg_mgr.save()
         self.control_panel.load_config(self.cfg)
+        self._refresh_status_lens_combo()
         self._push_state_to_compositor()
 
     def _on_ruler_ui_changed(self) -> None:
@@ -1092,14 +1317,26 @@ class MainWindow(QMainWindow):
 
         if meta.min_c is not None and meta.max_c is not None:
             unit = "ΔT" if meta.is_delta else "°C"
+            tgt_part = (
+                f"  |  Hedef: {meta.target_temp_c:.1f} {unit}"
+                if meta.target_temp_c is not None
+                else ""
+            )
             self.sb_minmax_lbl.setText(
-                f"Min: {meta.min_c:.1f} {unit}  |  Max: {meta.max_c:.1f} {unit}"
+                f"Min: {meta.min_c:.1f} {unit}  |  Max: {meta.max_c:.1f} {unit}{tgt_part}"
             )
             now = time.monotonic()
-            if now - self._last_sparkline_push >= 0.25:
+            if now - self._last_curve_push >= 0.20:
                 roi_max = meta.roi_stats["max_c"] if meta.roi_stats else None
-                self.control_panel.sparkline.push_sample(meta.max_c, roi_max)
-                self._last_sparkline_push = now
+                self.thermal_curve_panel.push_sample(
+                    target_c=meta.target_temp_c,
+                    max_c=meta.max_c,
+                    roi_max_c=roi_max,
+                    is_delta=meta.is_delta,
+                    target_pinned=self._state.reticle_pinned,
+                    now_mono=now,
+                )
+                self._last_curve_push = now
         else:
             self.sb_minmax_lbl.setText("Min/Max: Standart UVC")
 
@@ -1144,6 +1381,7 @@ class MainWindow(QMainWindow):
             return False
         self._before_snapshot = snap
         self.control_panel.set_before_status(snap[1], snap[2])
+        self.viewport.trigger_flash()
         self.statusBar().showMessage("Onarım Öncesi görsel hafızaya alındı.", 3000)
         self.viewport.show_toast("Onarım Öncesi görsel yakalandı")
         return True
@@ -1154,6 +1392,7 @@ class MainWindow(QMainWindow):
             return False
         self._after_snapshot = snap
         self.control_panel.set_after_status(snap[1], snap[2])
+        self.viewport.trigger_flash()
         self.statusBar().showMessage("Onarım Sonrası görsel hafızaya alındı.", 3000)
         self.viewport.show_toast("Onarım Sonrası görsel yakalandı")
         return True
@@ -1163,6 +1402,7 @@ class MainWindow(QMainWindow):
         if snap is None:
             return None
         path = save_screenshot_png(snap[0])
+        self.viewport.trigger_flash()
         self.statusBar().showMessage(f"PNG kaydedildi: {path.name}", 4000)
         self.viewport.show_toast(f"Kaydedildi: {path.name}")
         return str(path)
@@ -1213,12 +1453,13 @@ class MainWindow(QMainWindow):
     def open_shortcuts_help(self) -> None:
         help_text = (
             "<b>Görüntüleme Modları</b><br>"
-            "• <b>F1</b>: Yan Yana (4K + Termal)<br>"
-            "• <b>F2</b>: Termal Bindirme (Overlay)<br>"
-            "• <b>F3</b>: PiP Pencere (Sürükle / Boyutlandır)<br>"
-            "• <b>F4</b>: Sadece 4K Mikroskop<br>"
-            "• <b>F5</b>: Referans / Canlı Kıyaslama<br>"
-            "• <b>F6</b>: Sadece Termal Kamera<br><br>"
+            "• <b>F1</b>: 4K Mikroskop<br>"
+            "• <b>F2</b>: Termal Kamera<br>"
+            "• <b>F3</b>: Yan Yana (4K + Termal)<br>"
+            "• <b>F4</b>: PiP Pencere (Sürükle / Boyutlandır)<br>"
+            "• <b>F5</b>: Termal Bindirme (Overlay)<br>"
+            "• <b>F6</b>: Referans / Canlı Kıyaslama<br>"
+            "• <b>F7</b>: Kıyaslama için Referans Karesi Al<br><br>"
             "<b>Termal &amp; Görünüm</b><br>"
             "• <b>- / +</b>: Termal opaklık (%5 azalt / artır)<br>"
             "• <b>F8</b>: Termal renk paletini değiştir<br>"
@@ -1228,6 +1469,11 @@ class MainWindow(QMainWindow):
             "• <b>F12</b>: PDF Müşteri Tamir Raporu<br><br>"
             "<b>Diğer İşlemler</b><br>"
             "• <b>Space</b>: Görüntüyü dondur / devam et<br>"
+            "• <b>C</b>: Merkez hedefleme artısını aç / kapat<br>"
+            "• <b>P</b>: Tepe Tut (Peak Hold) aç / kapat<br>"
+            "• <b>Ctrl + Sol Tık / Sağ Tık</b>: Hedef artısını kilitle / merkeze sıfırla<br>"
+            "• <b>Alt + Sol Sürükle / Tekerlek</b>: Canlı termal hizalama (X/Y &amp; Ölçek)<br>"
+            "• <b>G / M</b>: Sıcaklık-zaman grafiği / olay işareti (Voltaj)<br>"
             "• <b>S</b>: Anlık PNG ekran görüntüsü<br>"
             "• <b>R</b>: Zoom / Pan sıfırla (1.0x)<br>"
             "• <b>Fare Tekerleği / Sağ Sürükle</b>: İmlece zoom &amp; kaydırma<br>"
@@ -1242,12 +1488,28 @@ class MainWindow(QMainWindow):
             self.cfg.report_defaults.logo_path = logo
             self.cfg_mgr.save()
 
+        def _save_history(device: str, fault: str, repair: str) -> None:
+            rd = self.cfg.report_defaults
+            rd.recent_devices = ReportDefaults.push_mru(rd.recent_devices, device)
+            rd.recent_faults = ReportDefaults.push_mru(rd.recent_faults, fault)
+            rd.recent_repairs = ReportDefaults.push_mru(rd.recent_repairs, repair)
+            self.cfg_mgr.save()
+
+        def _curve_provider() -> dict[str, object]:
+            return {
+                "image_bgr": self.thermal_curve_panel.render_for_pdf(),
+                "metrics": self.thermal_curve_panel.get_summary_metrics(),
+                "csv_text": self.thermal_curve_panel.format_csv_text(),
+            }
+
         dlg = RepairReportDialog(
             defaults=self.cfg.report_defaults,
             before_snap=self._before_snapshot,
             after_snap=self._after_snapshot,
             live_capture_fn=self._take_live_snapshot_tuple,
             on_defaults_updated=_save_defaults,
+            thermal_curve_provider=_curve_provider,
+            on_history_updated=_save_history,
             parent=self,
         )
         dlg.exec()
@@ -1257,6 +1519,7 @@ class MainWindow(QMainWindow):
         """Stop recording, release hardware cameras, and hide window to system tray."""
         self._stop_recording()
         self._sleeping = True
+        self.thermal_curve_panel.set_external_paused(True)
         self.compositor_thread.set_sleeping(True)
         self.micro_thread.set_sleeping(True)
         self.thermal_thread.set_sleeping(True)
@@ -1267,6 +1530,7 @@ class MainWindow(QMainWindow):
     def wake_from_tray(self) -> None:
         """Restore window to foreground and wake camera & compositor threads."""
         self._sleeping = False
+        self.thermal_curve_panel.set_external_paused(self._frozen)
         self.micro_thread.set_sleeping(False)
         self.thermal_thread.set_sleeping(False)
         self.compositor_thread.set_sleeping(False)

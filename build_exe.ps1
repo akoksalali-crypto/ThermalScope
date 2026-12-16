@@ -60,9 +60,11 @@ if ($Kiosk) {
     New-Item -ItemType Directory -Path (Split-Path -Parent $KioskOut) -Force | Out-Null
     Move-Item -Path (Join-Path $StageDist "ThermalScope") -Destination $KioskOut
 
-    $InstallerSrc = Join-Path $ProjectRoot "install_kiosk.ps1"
-    if (Test-Path $InstallerSrc) {
-        Copy-Item -Path $InstallerSrc -Destination (Join-Path $KioskOut "install_kiosk.ps1") -Force
+    foreach ($helper in @("install_kiosk.ps1", "install_kiosk.bat", "uninstall_kiosk.bat")) {
+        $HelperSrc = Join-Path $ProjectRoot $helper
+        if (Test-Path $HelperSrc) {
+            Copy-Item -Path $HelperSrc -Destination (Join-Path $KioskOut $helper) -Force
+        }
     }
     $KioskConfig = Join-Path $KioskOut "config.json"
     $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)

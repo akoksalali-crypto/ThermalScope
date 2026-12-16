@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import lru_cache
+import math
 import threading
 import time
 from typing import Optional
@@ -80,6 +81,12 @@ class CompositeState:
     span_min_c: float = 20.0
     span_max_c: float = 90.0
     spot_pins_norm: list[tuple[float, float]] = field(default_factory=list)
+    reticle_enabled: bool = True
+    reticle_pinned: bool = False
+    reticle_pos_norm: tuple[float, float] = (0.5, 0.5)
+    reticle_sample_size: int = 3
+    peak_hold_enabled: bool = False
+    peak_hold_decay_sec: float = 10.0
     micro_disconnected_msg: str = ""
     thermal_disconnected_msg: str = ""
 
@@ -102,6 +109,49 @@ class CompositeMeta:
     homography_handles_px: list[tuple[int, int]]
     temp_map_canvas: Optional[np.ndarray]
     composed_bgr: np.ndarray
+    target_temp_c: Optional[float] = None
+    reticle_canvas_px: Optional[tuple[int, int]] = None
+
+
+class PeakHoldTracker:
+    """Tracks per-pixel thermal peak retention with optional exponential decay."""
+
+    def __init__(self) -> None:
+        self._peak_map: Optional[np.ndarray] = None
+        self._last_ts: Optional[float] = None
+
+    def reset(self) -> None:
+        self._peak_map = None
+        self._last_ts = None
+
+    def current(self) -> Optional[np.ndarray]:
+        return None if self._peak_map is None else self._peak_map.copy()
+
+    def update(
+        self,
+        temp_c: np.ndarray,
+        decay_sec: float,
+        now: Optional[float] = None,
+    ) -> np.ndarray:
+        ts = time.monotonic() if now is None else float(now)
+        live = np.asarray(temp_c, dtype=np.float32)
+        if self._peak_map is None or self._peak_map.shape != live.shape:
+            self._peak_map = live.copy()
+            self._last_ts = ts
+            return self._peak_map.copy()
+
+        dt = max(0.0, ts - (self._last_ts if self._last_ts is not None else ts))
+        self._last_ts = ts
+
+        if decay_sec > 0.0 and dt > 0.0:
+            tau = max(0.1, float(decay_sec) * 0.5)
+            alpha = min(1.0, 1.0 - math.exp(-dt / tau))
+            decayed = self._peak_map + alpha * (live - self._peak_map)
+        else:
+            decayed = self._peak_map
+
+        self._peak_map = np.fmax(decayed, live).astype(np.float32)
+        return self._peak_map.copy()
 
 
 @lru_cache(maxsize=16)
@@ -137,8 +187,13 @@ def _render_waiting_panel(w: int, h: int, title: str, subtitle: str) -> np.ndarr
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
 
-@lru_cache(maxsize=8)
-def _render_utf8_badge(text: str, bg_rgb: tuple[int, int, int], fg_rgb: tuple[int, int, int]) -> np.ndarray:
+@lru_cache(maxsize=32)
+def _render_utf8_badge(
+    text: str,
+    bg_rgb: tuple[int, int, int],
+    fg_rgb: tuple[int, int, int],
+    border_rgb: tuple[int, int, int] = (245, 158, 11),
+) -> np.ndarray:
     """Render a crisp UTF-8 status badge as BGR ndarray."""
     try:
         font = ImageFont.truetype(str(resource_path("assets/fonts/DejaVuSans-Bold.ttf")), 13)
@@ -151,7 +206,7 @@ def _render_utf8_badge(text: str, bg_rgb: tuple[int, int, int], fg_rgb: tuple[in
     th = max(14, bbox[3] - bbox[1]) + 12
     img = Image.new("RGB", (tw, th), bg_rgb)
     draw = ImageDraw.Draw(img)
-    draw.rectangle([0, 0, tw - 1, th - 1], outline=(245, 158, 11), width=1)
+    draw.rectangle([0, 0, tw - 1, th - 1], outline=border_rgb, width=1)
     draw.text((tw // 2, th // 2), text, fill=fg_rgb, font=font, anchor="mm")
     return cv2.cvtColor(np.asarray(img, dtype=np.uint8), cv2.COLOR_RGB2BGR)
 
@@ -189,6 +244,147 @@ def _draw_crosshair(
     cv2.line(img, (x - size, y), (x + size, y), color, 1, cv2.LINE_AA)
     cv2.line(img, (x, y - size), (x, y + size), color, 1, cv2.LINE_AA)
     _draw_pill_label(img, label, (x + 12, y - 6), bg_color=color)
+
+
+def _sample_temp_at(
+    temp_map: Optional[np.ndarray], x: int, y: int, sample_size: int = 3
+) -> Optional[float]:
+    """Sample temperature at (x, y) using 1x1 or noise-filtered NxN neighborhood."""
+    if temp_map is None or temp_map.size == 0:
+        return None
+    h, w = temp_map.shape[:2]
+    if x < 0 or x >= w or y < 0 or y >= h:
+        return None
+    if sample_size <= 1:
+        val = float(temp_map[y, x])
+        return None if np.isnan(val) else val
+    r = max(1, int(sample_size) // 2)
+    patch = temp_map[max(0, y - r) : min(h, y + r + 1), max(0, x - r) : min(w, x + r + 1)]
+    valid = patch[~np.isnan(patch)]
+    if valid.size == 0:
+        return None
+    return float(np.mean(valid))
+
+
+def _project_micro_norm_to_thermal_px(
+    th_w: int,
+    th_h: int,
+    src_w: int,
+    src_h: int,
+    profile: AlignmentProfile,
+    sx_n: float,
+    sy_n: float,
+) -> Optional[tuple[float, float]]:
+    """Project source microscope normalized coords (0..1) into thermal pixel coords."""
+    if th_w <= 0 or th_h <= 0 or src_w <= 0 or src_h <= 0:
+        return None
+    m_full = ThermalAligner.compute_transform_matrix(th_w, th_h, src_w, src_h, profile)
+    try:
+        m_inv = np.linalg.inv(m_full)
+    except np.linalg.LinAlgError:
+        return None
+    pt = m_inv @ np.array([sx_n * src_w, sy_n * src_h, 1.0], dtype=np.float64)
+    if abs(pt[2]) < 1e-6:
+        return None
+    return (float(pt[0] / pt[2]), float(pt[1] / pt[2]))
+
+
+def _map_src_norm_to_canvas(
+    src_nx: float,
+    src_ny: float,
+    src_w: int,
+    src_h: int,
+    crop_rect: tuple[int, int, int, int],
+    dst_rect: tuple[int, int, int, int],
+    offset_x: int = 0,
+) -> tuple[int, int]:
+    x0, y0, cw, ch = crop_rect
+    ox, oy, nw, nh = dst_rect
+    cx = offset_x + ox + (src_nx * src_w - x0) * (nw / float(max(1, cw)))
+    cy = oy + (src_ny * src_h - y0) * (nh / float(max(1, ch)))
+    return int(round(cx)), int(round(cy))
+
+
+def _map_canvas_to_src_norm(
+    cx: float,
+    cy: float,
+    src_w: int,
+    src_h: int,
+    crop_rect: tuple[int, int, int, int],
+    dst_rect: tuple[int, int, int, int],
+    offset_x: int = 0,
+) -> tuple[float, float]:
+    x0, y0, cw, ch = crop_rect
+    ox, oy, nw, nh = dst_rect
+    sx = (x0 + (cx - offset_x - ox) * (cw / float(max(1, nw)))) / float(max(1, src_w))
+    sy = (y0 + (cy - oy) * (ch / float(max(1, nh)))) / float(max(1, src_h))
+    return float(np.clip(sx, 0.0, 1.0)), float(np.clip(sy, 0.0, 1.0))
+
+
+def _draw_precision_reticle(
+    canvas: np.ndarray,
+    rx: int,
+    ry: int,
+    tick_px: Optional[float],
+    target_c: Optional[float],
+    unit: str,
+    is_pinned: bool,
+    show_badge: bool = True,
+) -> None:
+    """Draw TBK R-2201 style precision crosshair with optional 1 mm ticks and live readout."""
+    ch, cw = canvas.shape[:2]
+    arm_len = max(56, min(140, int(min(cw, ch) * 0.22)))
+    gap = 14
+    outer = (10, 12, 16)
+    inner = (20, 195, 255) if is_pinned else (235, 210, 20)
+
+    segments = [
+        ((rx - arm_len, ry), (rx - gap, ry)),
+        ((rx + gap, ry), (rx + arm_len, ry)),
+        ((rx, ry - arm_len), (rx, ry - gap)),
+        ((rx, ry + gap), (rx, ry + arm_len)),
+    ]
+    for p1, p2 in segments:
+        cv2.line(canvas, p1, p2, outer, 3, cv2.LINE_AA)
+        cv2.line(canvas, p1, p2, inner, 1, cv2.LINE_AA)
+
+    if tick_px is not None and 6.0 <= tick_px <= arm_len:
+        mm_idx = 1
+        while True:
+            dist = tick_px * mm_idx
+            if dist > arm_len - 4:
+                break
+            d_int = int(round(dist))
+            if d_int >= gap + 2:
+                half = 7 if (mm_idx % 5 == 0) else 4
+                for p1, p2 in (
+                    ((rx - d_int, ry - half), (rx - d_int, ry + half)),
+                    ((rx + d_int, ry - half), (rx + d_int, ry + half)),
+                    ((rx - half, ry - d_int), (rx + half, ry - d_int)),
+                    ((rx - half, ry + d_int), (rx + half, ry + d_int)),
+                ):
+                    cv2.line(canvas, p1, p2, outer, 3, cv2.LINE_AA)
+                    cv2.line(canvas, p1, p2, inner, 1, cv2.LINE_AA)
+            mm_idx += 1
+
+    cv2.circle(canvas, (rx, ry), 10, outer, 3, cv2.LINE_AA)
+    cv2.circle(canvas, (rx, ry), 10, inner, 1, cv2.LINE_AA)
+
+    if not show_badge:
+        return
+
+    unit_disp = "ΔT" if unit == "dT" else "°C"
+    prefix = "Hedef [K]" if is_pinned else "Hedef"
+    txt = f"{prefix}: {target_c:.1f} {unit_disp}" if target_c is not None else f"{prefix}: -"
+    border_rgb = (245, 158, 11) if is_pinned else (6, 182, 212)
+    fg_rgb = (254, 243, 199) if is_pinned else (224, 247, 250)
+    badge = _render_utf8_badge(txt, (16, 20, 26), fg_rgb, border_rgb=border_rgb)
+    bh, bw = badge.shape[:2]
+    if cw <= bw + 12 or ch <= bh + 12:
+        return
+    bx = max(6, min(cw - bw - 6, rx + 16))
+    by = max(6, min(ch - bh - 6, ry - bh - 14))
+    canvas[by : by + bh, bx : bx + bw] = badge
 
 
 def _extract_msx_edges(bgr: np.ndarray) -> np.ndarray:
@@ -376,6 +572,8 @@ class CompositorEngine:
         canvas_size: tuple[int, int],
         frozen_ref_bgr: Optional[np.ndarray] = None,
         baseline_temp_c: Optional[np.ndarray] = None,
+        peak_hold_temp_c: Optional[np.ndarray] = None,
+        peak_hold_tracker: Optional[PeakHoldTracker] = None,
     ) -> CompositeMeta:
         cw_out = max(320, int(canvas_size[0]))
         ch_out = max(240, int(canvas_size[1]))
@@ -411,6 +609,20 @@ class CompositorEngine:
                 offset_c=state.offset_c,
                 baseline_temp_c=baseline_temp_c,
             )
+            if state.peak_hold_enabled and not th_frame.is_delta and th_frame.temp_c is not None:
+                held: Optional[np.ndarray] = None
+                if (
+                    peak_hold_temp_c is not None
+                    and peak_hold_temp_c.shape == th_frame.temp_c.shape
+                ):
+                    held = peak_hold_temp_c.astype(np.float32, copy=True)
+                elif peak_hold_tracker is not None:
+                    held = peak_hold_tracker.update(th_frame.temp_c, state.peak_hold_decay_sec)
+                if held is not None:
+                    th_frame.temp_c = held
+                    if not np.all(np.isnan(held)):
+                        th_frame.min_c = float(np.nanmin(held))
+                        th_frame.max_c = float(np.nanmax(held))
             manual_rng = (
                 (state.span_min_c, state.span_max_c)
                 if (
@@ -452,11 +664,16 @@ class CompositorEngine:
         pip_rect_px: Optional[tuple[int, int, int, int]] = None
         homography_handles_px: list[tuple[int, int]] = []
         ruler_ref_w = cw_out
+        micro_crop_rect: Optional[tuple[int, int, int, int]] = None
+        micro_dst_rect: Optional[tuple[int, int, int, int]] = None
+        th_crop_rect: Optional[tuple[int, int, int, int]] = None
+        th_dst_rect: Optional[tuple[int, int, int, int]] = None
+        split_th_rect: Optional[tuple[int, int, int, int]] = None
 
         mode = state.display_mode
 
         if mode == DisplayMode.MICROSCOPE_ONLY:
-            canvas, _, dst_rect = cls._crop_and_resize_microscope(
+            canvas, micro_crop_rect, micro_dst_rect = cls._crop_and_resize_microscope(
                 micro_bgr,
                 state.digital_zoom,
                 state.pan_norm_x,
@@ -465,7 +682,7 @@ class CompositorEngine:
                 ch_out,
                 state.micro_aspect_mode,
             )
-            ruler_ref_w = dst_rect[2]
+            ruler_ref_w = micro_dst_rect[2]
 
         elif mode == DisplayMode.THERMAL_ONLY:
             if th_colored is not None and th_frame is not None:
@@ -483,6 +700,8 @@ class CompositorEngine:
                 cy = float(np.clip(state.pan_norm_y, 0.0, 1.0)) * th_h
                 x0 = int(round(np.clip(cx - cw * 0.5, 0, max(0, th_w - cw))))
                 y0 = int(round(np.clip(cy - ch * 0.5, 0, max(0, th_h - ch))))
+                th_crop_rect = (x0, y0, cw, ch)
+                th_dst_rect = (ox, oy, nw, nh)
 
                 th_crop = th_colored[y0 : y0 + ch, x0 : x0 + cw]
                 canvas[oy : oy + nh, ox : ox + nw] = cv2.resize(
@@ -523,7 +742,7 @@ class CompositorEngine:
                 ch_out,
                 state.micro_aspect_mode,
             )
-            right_view, _, dst_rect = cls._crop_and_resize_microscope(
+            right_view, micro_crop_rect, micro_dst_rect = cls._crop_and_resize_microscope(
                 micro_bgr,
                 state.digital_zoom,
                 state.pan_norm_x,
@@ -543,12 +762,12 @@ class CompositorEngine:
                 (245, 190, 80),
             )
             _draw_pill_label(canvas, "CANLI KART", (half_w + 14, 28), (20, 90, 45))
-            ruler_ref_w = dst_rect[2]
+            ruler_ref_w = micro_dst_rect[2]
 
         elif mode == DisplayMode.SPLIT_SCREEN:
             half_w = cw_out // 2
             right_w = cw_out - half_w
-            left_view, crop_rect, dst_rect = cls._crop_and_resize_microscope(
+            left_view, micro_crop_rect, micro_dst_rect = cls._crop_and_resize_microscope(
                 micro_bgr,
                 state.digital_zoom,
                 state.pan_norm_x,
@@ -558,7 +777,7 @@ class CompositorEngine:
                 state.micro_aspect_mode,
             )
             canvas[:, :half_w] = left_view
-            ruler_ref_w = dst_rect[2]
+            ruler_ref_w = micro_dst_rect[2]
 
             if th_colored is not None and th_frame is not None:
                 th_h, th_w = th_colored.shape[:2]
@@ -567,6 +786,7 @@ class CompositorEngine:
                 nh = max(1, int(round(th_h * scale)))
                 ox = half_w + (right_w - nw) // 2
                 oy = (ch_out - nh) // 2
+                split_th_rect = (ox, oy, nw, nh)
 
                 th_res = cv2.resize(th_colored, (nw, nh), interpolation=cv2.INTER_LINEAR)
                 if state.msx_enabled:
@@ -599,7 +819,7 @@ class CompositorEngine:
             _draw_pill_label(canvas, "TERMAL P2 PRO", (half_w + 14, 28), (30, 35, 42))
 
         elif mode == DisplayMode.PIP:
-            canvas, _, dst_rect = cls._crop_and_resize_microscope(
+            canvas, micro_crop_rect, micro_dst_rect = cls._crop_and_resize_microscope(
                 micro_bgr,
                 state.digital_zoom,
                 state.pan_norm_x,
@@ -608,7 +828,7 @@ class CompositorEngine:
                 ch_out,
                 state.micro_aspect_mode,
             )
-            ruler_ref_w = dst_rect[2]
+            ruler_ref_w = micro_dst_rect[2]
             rx, ry, rw, rh = state.pip_rect_norm
             pw = max(120, min(cw_out - 20, int(round(rw * cw_out))))
             ph = max(90, min(ch_out - 20, int(round(rh * ch_out))))
@@ -646,7 +866,7 @@ class CompositorEngine:
             )
 
         else:  # DisplayMode.OVERLAY
-            micro_view, crop_rect, dst_rect = cls._crop_and_resize_microscope(
+            micro_view, micro_crop_rect, micro_dst_rect = cls._crop_and_resize_microscope(
                 micro_bgr,
                 state.digital_zoom,
                 state.pan_norm_x,
@@ -656,12 +876,12 @@ class CompositorEngine:
                 state.micro_aspect_mode,
             )
             canvas = micro_view
-            ruler_ref_w = dst_rect[2]
+            ruler_ref_w = micro_dst_rect[2]
 
             if th_colored is not None and th_frame is not None:
                 th_h, th_w = th_colored.shape[:2]
                 mat = cls._compose_view_alignment_matrix(
-                    th_w, th_h, src_w, src_h, crop_rect, dst_rect, state.alignment
+                    th_w, th_h, src_w, src_h, micro_crop_rect, micro_dst_rect, state.alignment
                 )
 
                 warped_th = cv2.warpPerspective(
@@ -730,8 +950,8 @@ class CompositorEngine:
                     canvas = np.where(valid_mask[:, :, None], blended, canvas)
 
                 if state.show_homography_handles:
-                    x0, y0, c_w, c_h = crop_rect
-                    ox, oy, nw, nh = dst_rect
+                    x0, y0, c_w, c_h = micro_crop_rect
+                    ox, oy, nw, nh = micro_dst_rect
                     sx = nw / float(c_w)
                     sy = nh / float(c_h)
                     for idx, pt_norm in enumerate(state.alignment.homography_dst_norm):
@@ -927,6 +1147,197 @@ class CompositorEngine:
             if cb_min is not None and cb_max is not None:
                 _draw_colorbar(canvas, state.palette, cb_min, cb_max, unit)
 
+        # Precision Center / Pinned Target Reticle (TBK R-2201 style)
+        target_temp_c: Optional[float] = None
+        reticle_canvas_px: Optional[tuple[int, int]] = None
+        th_temp_mat = th_frame.temp_c if th_frame is not None else None
+        th_mat_h, th_mat_w = th_temp_mat.shape[:2] if th_temp_mat is not None else (0, 0)
+        tick_px = (
+            MetricRuler.grid_spacing_px(1.0, state.ruler, ruler_ref_w, state.digital_zoom)
+            if state.ruler.px_per_mm > 0
+            else None
+        )
+        sx_pin = float(np.clip(state.reticle_pos_norm[0], 0.0, 1.0))
+        sy_pin = float(np.clip(state.reticle_pos_norm[1], 0.0, 1.0))
+        sample_sz = int(max(1, state.reticle_sample_size))
+
+        if mode == DisplayMode.SPLIT_SCREEN:
+            half_w = cw_out // 2
+            right_w = cw_out - half_w
+            if not state.reticle_pinned:
+                lx, ly = half_w // 2, ch_out // 2
+                if split_th_rect is not None:
+                    rx_th = split_th_rect[0] + split_th_rect[2] // 2
+                    ry_th = split_th_rect[1] + split_th_rect[3] // 2
+                else:
+                    rx_th, ry_th = half_w + right_w // 2, ch_out // 2
+                target_temp_c = _sample_temp_at(temp_canvas, rx_th, ry_th, sample_sz)
+            else:
+                if micro_crop_rect is not None and micro_dst_rect is not None:
+                    lx, ly = _map_src_norm_to_canvas(
+                        sx_pin, sy_pin, src_w, src_h, micro_crop_rect, micro_dst_rect
+                    )
+                else:
+                    lx, ly = half_w // 2, ch_out // 2
+                rx_th, ry_th = half_w + right_w // 2, ch_out // 2
+                if th_temp_mat is not None:
+                    tpt = _project_micro_norm_to_thermal_px(
+                        th_mat_w, th_mat_h, src_w, src_h, state.alignment, sx_pin, sy_pin
+                    )
+                    if tpt is not None:
+                        target_temp_c = _sample_temp_at(
+                            th_temp_mat, int(round(tpt[0])), int(round(tpt[1])), sample_sz
+                        )
+                        if split_th_rect is not None:
+                            ox, oy, nw, nh = split_th_rect
+                            rx_th = ox + int(round((tpt[0] / float(max(1, th_mat_w))) * nw))
+                            ry_th = oy + int(round((tpt[1] / float(max(1, th_mat_h))) * nh))
+            reticle_canvas_px = (lx, ly)
+            if state.reticle_enabled:
+                if 0 <= lx < half_w and 0 <= ly < ch_out:
+                    _draw_precision_reticle(
+                        canvas,
+                        lx,
+                        ly,
+                        tick_px,
+                        target_temp_c,
+                        unit,
+                        state.reticle_pinned,
+                        show_badge=(split_th_rect is None),
+                    )
+                if split_th_rect is not None and half_w <= rx_th < cw_out and 0 <= ry_th < ch_out:
+                    _draw_precision_reticle(
+                        canvas,
+                        rx_th,
+                        ry_th,
+                        None,
+                        target_temp_c,
+                        unit,
+                        state.reticle_pinned,
+                        show_badge=True,
+                    )
+
+        elif mode == DisplayMode.THERMAL_ONLY:
+            if not state.reticle_pinned:
+                rx, ry = cw_out // 2, ch_out // 2
+                target_temp_c = _sample_temp_at(temp_canvas, rx, ry, sample_sz)
+            else:
+                rx, ry = cw_out // 2, ch_out // 2
+                if th_temp_mat is not None:
+                    tpt = _project_micro_norm_to_thermal_px(
+                        th_mat_w, th_mat_h, src_w, src_h, state.alignment, sx_pin, sy_pin
+                    )
+                    if tpt is not None:
+                        target_temp_c = _sample_temp_at(
+                            th_temp_mat, int(round(tpt[0])), int(round(tpt[1])), sample_sz
+                        )
+                        if th_crop_rect is not None and th_dst_rect is not None:
+                            rx, ry = _map_src_norm_to_canvas(
+                                tpt[0] / float(max(1, th_mat_w)),
+                                tpt[1] / float(max(1, th_mat_h)),
+                                th_mat_w,
+                                th_mat_h,
+                                th_crop_rect,
+                                th_dst_rect,
+                            )
+            reticle_canvas_px = (rx, ry)
+            if state.reticle_enabled and 0 <= rx < cw_out and 0 <= ry < ch_out:
+                _draw_precision_reticle(
+                    canvas,
+                    rx,
+                    ry,
+                    None,
+                    target_temp_c,
+                    unit,
+                    state.reticle_pinned,
+                    show_badge=True,
+                )
+
+        else:
+            offset_x = (cw_out // 2) if mode == DisplayMode.SPLIT_FREEZE else 0
+            if not state.reticle_pinned:
+                rx = (
+                    (cw_out // 2) + (cw_out - (cw_out // 2)) // 2
+                    if mode == DisplayMode.SPLIT_FREEZE
+                    else cw_out // 2
+                )
+                ry = ch_out // 2
+                if micro_crop_rect is not None and micro_dst_rect is not None:
+                    src_target = _map_canvas_to_src_norm(
+                        rx, ry, src_w, src_h, micro_crop_rect, micro_dst_rect, offset_x=offset_x
+                    )
+                else:
+                    src_target = (0.5, 0.5)
+            else:
+                src_target = (sx_pin, sy_pin)
+                if micro_crop_rect is not None and micro_dst_rect is not None:
+                    rx, ry = _map_src_norm_to_canvas(
+                        sx_pin,
+                        sy_pin,
+                        src_w,
+                        src_h,
+                        micro_crop_rect,
+                        micro_dst_rect,
+                        offset_x=offset_x,
+                    )
+                else:
+                    rx, ry = cw_out // 2, ch_out // 2
+
+            if mode == DisplayMode.OVERLAY:
+                target_temp_c = _sample_temp_at(temp_canvas, rx, ry, sample_sz)
+            elif mode == DisplayMode.PIP and pip_rect_px is not None:
+                px, py, pw, ph = pip_rect_px
+                if px <= rx < px + pw and py <= ry < py + ph:
+                    target_temp_c = _sample_temp_at(temp_canvas, rx, ry, sample_sz)
+
+            if target_temp_c is None and th_temp_mat is not None:
+                tpt = _project_micro_norm_to_thermal_px(
+                    th_mat_w,
+                    th_mat_h,
+                    src_w,
+                    src_h,
+                    state.alignment,
+                    src_target[0],
+                    src_target[1],
+                )
+                if tpt is not None:
+                    target_temp_c = _sample_temp_at(
+                        th_temp_mat, int(round(tpt[0])), int(round(tpt[1])), sample_sz
+                    )
+
+            reticle_canvas_px = (rx, ry)
+            if state.reticle_enabled and 0 <= rx < cw_out and 0 <= ry < ch_out:
+                _draw_precision_reticle(
+                    canvas,
+                    rx,
+                    ry,
+                    tick_px,
+                    target_temp_c,
+                    unit,
+                    state.reticle_pinned,
+                    show_badge=True,
+                )
+
+        # Peak Hold badge
+        if (
+            state.peak_hold_enabled
+            and th_frame is not None
+            and not th_frame.is_delta
+            and mode
+            in (
+                DisplayMode.OVERLAY,
+                DisplayMode.SPLIT_SCREEN,
+                DisplayMode.PIP,
+                DisplayMode.THERMAL_ONLY,
+            )
+        ):
+            pk_lbl = (
+                "TEPE TUT (SONSUZ)"
+                if state.peak_hold_decay_sec <= 0
+                else f"TEPE TUT ({int(round(state.peak_hold_decay_sec))}s)"
+            )
+            _draw_pill_label(canvas, pk_lbl, (14, 56), (15, 53, 120), (255, 255, 255))
+
         # Alarm Border
         alarm_active = bool(
             state.alarm_enabled
@@ -962,6 +1373,8 @@ class CompositorEngine:
             homography_handles_px=homography_handles_px,
             temp_map_canvas=temp_canvas,
             composed_bgr=canvas,
+            target_temp_c=target_temp_c,
+            reticle_canvas_px=reticle_canvas_px,
         )
 
 
@@ -985,6 +1398,12 @@ class CompositorThread(QThread):
         self._frozen_ref_board_bgr: Optional[np.ndarray] = None
         self._baseline_temp_c: Optional[np.ndarray] = None
         self._latest_meta: Optional[CompositeMeta] = None
+        self._peak_tracker = PeakHoldTracker()
+        self._prev_peak_enabled = False
+
+    def reset_peak_hold(self) -> None:
+        with self._lock:
+            self._peak_tracker.reset()
 
     def set_canvas_size(self, w: int, h: int) -> None:
         with self._lock:
@@ -1061,7 +1480,15 @@ class CompositorThread(QThread):
             target = (sw, sh)
         else:
             target = canvas_sz
-        return CompositorEngine.compose(m, t, st, target, ref, base)
+        return CompositorEngine.compose(
+            m,
+            t,
+            st,
+            target,
+            ref,
+            base,
+            peak_hold_temp_c=self._peak_tracker.current(),
+        )
 
     def stop(self) -> None:
         self._running = False
@@ -1106,14 +1533,30 @@ class CompositorThread(QThread):
             state.micro_disconnected_msg = micro_disc
             state.thermal_disconnected_msg = therm_disc
 
-            meta = CompositorEngine.compose(
-                micro_bgr,
-                raw_thermal,
-                state,
-                canvas_size,
-                frozen_ref_bgr=ref_board,
-                baseline_temp_c=baseline,
-            )
+            if not state.peak_hold_enabled and self._prev_peak_enabled:
+                self._peak_tracker.reset()
+            self._prev_peak_enabled = bool(state.peak_hold_enabled)
+
+            if frozen:
+                meta = CompositorEngine.compose(
+                    micro_bgr,
+                    raw_thermal,
+                    state,
+                    canvas_size,
+                    frozen_ref_bgr=ref_board,
+                    baseline_temp_c=baseline,
+                    peak_hold_temp_c=self._peak_tracker.current(),
+                )
+            else:
+                meta = CompositorEngine.compose(
+                    micro_bgr,
+                    raw_thermal,
+                    state,
+                    canvas_size,
+                    frozen_ref_bgr=ref_board,
+                    baseline_temp_c=baseline,
+                    peak_hold_tracker=self._peak_tracker,
+                )
             with self._lock:
                 self._latest_meta = meta
 

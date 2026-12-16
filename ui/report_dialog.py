@@ -12,6 +12,8 @@ import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -49,13 +51,17 @@ class RepairReportDialog(QDialog):
         after_snap: Optional[tuple[np.ndarray, Optional[float], str]],
         live_capture_fn: Callable[[], Optional[tuple[np.ndarray, Optional[float], str]]],
         on_defaults_updated: Callable[[str, str, str], None],
+        thermal_curve_provider: Optional[Callable[[], Optional[dict]]] = None,
+        on_history_updated: Optional[Callable[[str, str, str], None]] = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("PDF Müşteri Tamir Raporu — ThermalScope")
-        self.setMinimumSize(760, 680)
+        self.setMinimumSize(760, 700)
         self._live_capture_fn = live_capture_fn
         self._on_defaults_updated = on_defaults_updated
+        self._on_history_updated = on_history_updated
+        self._curve_bundle = thermal_curve_provider() if thermal_curve_provider else None
 
         self._before_snap = before_snap
         self._after_snap = after_snap
@@ -102,6 +108,30 @@ class RepairReportDialog(QDialog):
         )
         root.addWidget(self.delta_badge)
 
+        curve_row = QHBoxLayout()
+        self.include_curve_chk = QCheckBox("Isınma Grafiğini Rapora Ekle")
+        curve_img = self._curve_bundle.get("image_bgr") if self._curve_bundle else None
+        metrics = (self._curve_bundle.get("metrics") or {}) if self._curve_bundle else {}
+        if curve_img is not None:
+            self.include_curve_chk.setChecked(True)
+            t0_v = metrics.get("t0_c")
+            pk_v = metrics.get("peak_c")
+            rt_v = metrics.get("peak_rate_c_per_s")
+            t0_s = f"{t0_v:.1f} °C" if t0_v is not None else "-"
+            pk_s = f"{pk_v:.1f} °C" if pk_v is not None else "-"
+            rt_s = f"{rt_v:+.2f} °C/sn" if rt_v is not None else "-"
+            summary_txt = f"T0: {t0_s}  |  Tepe: {pk_s}  |  Max Hız: {rt_s}"
+        else:
+            self.include_curve_chk.setChecked(False)
+            self.include_curve_chk.setEnabled(False)
+            summary_txt = "Yeterli grafik verisi yok"
+        self.curve_summary_lbl = QLabel(summary_txt)
+        self.curve_summary_lbl.setStyleSheet("color:#94A3B8;")
+        curve_row.addWidget(self.include_curve_chk)
+        curve_row.addStretch(1)
+        curve_row.addWidget(self.curve_summary_lbl)
+        root.addLayout(curve_row)
+
         # Form metadata
         gb_form = QGroupBox("Servis & Müşteri Bilgileri")
         form = QFormLayout(gb_form)
@@ -119,12 +149,18 @@ class RepairReportDialog(QDialog):
         self.customer_edit = QLineEdit()
         self.customer_edit.setPlaceholderText("Müşteri / Firma Adı")
         self.work_order_edit = QLineEdit(f"IE-{datetime.now().strftime('%Y%m%d-%H%M')}")
-        self.device_edit = QLineEdit()
-        self.device_edit.setPlaceholderText("Örn: MacBook Pro A2338 / iPhone 14 Pro / GPU PCB")
-        self.fault_edit = QLineEdit()
-        self.fault_edit.setPlaceholderText("Örn: PPBUS_G3H hattında kısa devre, C104 aşırı ısınma")
-        self.repair_edit = QLineEdit()
-        self.repair_edit.setPlaceholderText("Örn: Arızalı C104 SMD kondansatör değiştirildi")
+        self.device_edit = self._make_mru_combo(
+            defaults.recent_devices,
+            "Örn: MacBook Pro A2338 / iPhone 14 Pro / GPU PCB",
+        )
+        self.fault_edit = self._make_mru_combo(
+            defaults.recent_faults,
+            "Örn: PPBUS_G3H hattında kısa devre, C104 aşırı ısınma",
+        )
+        self.repair_edit = self._make_mru_combo(
+            defaults.recent_repairs,
+            "Örn: Arızalı C104 SMD kondansatör değiştirildi",
+        )
         self.notes_edit = QPlainTextEdit()
         self.notes_edit.setMaximumHeight(68)
         self.notes_edit.setPlaceholderText("Teknisyen ölçüm notları ve test sonucu...")
@@ -158,6 +194,24 @@ class RepairReportDialog(QDialog):
         self.generate_btn.clicked.connect(self._generate_pdf)
 
         self._refresh_previews()
+
+    @staticmethod
+    def _make_mru_combo(items: list[str], placeholder: str) -> QComboBox:
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        for item in items:
+            clean = str(item).strip()
+            if clean:
+                combo.addItem(clean)
+        combo.setCurrentIndex(-1)
+        if combo.lineEdit() is not None:
+            combo.lineEdit().clear()
+            combo.lineEdit().setPlaceholderText(placeholder)
+        return combo
 
     def _browse_logo(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -208,14 +262,20 @@ class RepairReportDialog(QDialog):
         logo = self.logo_edit.text().strip()
         self._on_defaults_updated(company, tech, logo)
 
+        device = self.device_edit.currentText().strip()
+        fault = self.fault_edit.currentText().strip()
+        repair = self.repair_edit.currentText().strip()
+        if self._on_history_updated is not None:
+            self._on_history_updated(device, fault, repair)
+
         data = ReportData(
             company_name=company,
             technician=tech,
             customer_name=self.customer_edit.text().strip(),
             work_order_no=self.work_order_edit.text().strip(),
-            device_model=self.device_edit.text().strip(),
-            fault_description=self.fault_edit.text().strip(),
-            repair_action=self.repair_edit.text().strip(),
+            device_model=device,
+            fault_description=fault,
+            repair_action=repair,
             technician_notes=self.notes_edit.toPlainText().strip(),
             logo_path=logo,
             before_image_bgr=self._before_snap[0] if self._before_snap else None,
@@ -224,6 +284,34 @@ class RepairReportDialog(QDialog):
             after_image_bgr=self._after_snap[0] if self._after_snap else None,
             after_max_c=self._after_snap[1] if self._after_snap else None,
             after_timestamp=self._after_snap[2] if self._after_snap else "",
+            include_thermal_curve=bool(
+                self.include_curve_chk.isChecked()
+                and self._curve_bundle
+                and self._curve_bundle.get("image_bgr") is not None
+            ),
+            thermal_curve_image_bgr=(
+                self._curve_bundle.get("image_bgr") if self._curve_bundle else None
+            ),
+            curve_t0_c=(
+                (self._curve_bundle.get("metrics") or {}).get("t0_c")
+                if self._curve_bundle
+                else None
+            ),
+            curve_peak_c=(
+                (self._curve_bundle.get("metrics") or {}).get("peak_c")
+                if self._curve_bundle
+                else None
+            ),
+            curve_peak_rate_c_per_s=(
+                (self._curve_bundle.get("metrics") or {}).get("peak_rate_c_per_s")
+                if self._curve_bundle
+                else None
+            ),
+            curve_csv_text=(
+                str(self._curve_bundle.get("csv_text") or "")
+                if self._curve_bundle
+                else ""
+            ),
         )
 
         try:

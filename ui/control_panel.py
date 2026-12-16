@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from typing import Callable
+
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -28,10 +30,8 @@ from core.camera_discovery import (
     DEMO_MICROSCOPE_INDEX,
     DEMO_THERMAL_INDEX,
 )
-from core.compositor import DisplayMode
 from core.config_manager import AlignmentProfile, AppConfig, RESOLUTION_PRESETS, RulerProfile
 from core.thermal_parser import PALETTE_NAMES
-from ui.sparkline_widget import TempSparklineWidget
 from ui.viewport_widget import InteractionTool
 
 
@@ -47,12 +47,14 @@ class ControlPanel(QFrame):
     refresh_cameras_requested = Signal()
     demo_fault_toggled = Signal(bool)
     kiosk_mode_pref_changed = Signal(bool)
-    display_mode_requested = Signal(object)  # DisplayMode
-    split_freeze_capture_requested = Signal()
 
     thermal_params_changed = Signal()
     delta_capture_requested = Signal()
     delta_clear_requested = Signal()
+    reticle_reset_requested = Signal()
+    curve_panel_toggled = Signal(bool)
+    uvc_preset_applied = Signal(str)
+    peak_hold_reset_requested = Signal()
 
     alignment_changed = Signal()
     alignment_save_requested = Signal()
@@ -77,12 +79,43 @@ class ControlPanel(QFrame):
     report_dialog_requested = Signal()
     open_captures_folder_requested = Signal()
 
+    UVC_PRESETS: dict[str, dict[str, int]] = {
+        "Parlak Lehim": {
+            "brightness": 42,
+            "exposure": -7,
+            "contrast": 58,
+            "saturation": 45,
+            "sharpness": 55,
+            "wb_temp": 4800,
+        },
+        "Mat PCB": {
+            "brightness": 58,
+            "exposure": -5,
+            "contrast": 52,
+            "saturation": 55,
+            "sharpness": 50,
+            "wb_temp": 4500,
+        },
+        "BGA Yakın": {
+            "brightness": 50,
+            "exposure": -6,
+            "contrast": 68,
+            "saturation": 40,
+            "sharpness": 78,
+            "wb_temp": 5000,
+        },
+    }
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("ControlPanelFrame")
         self.setFixedWidth(372)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
         self._block_signals = False
+        self._uvc_debounce_timer = QTimer(self)
+        self._uvc_debounce_timer.setSingleShot(True)
+        self._uvc_debounce_timer.setInterval(70)
+        self._uvc_debounce_timer.timeout.connect(self._emit_uvc_now)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -112,6 +145,72 @@ class ControlPanel(QFrame):
         combo.setMinimumContentsLength(10)
         combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         return combo
+
+    @staticmethod
+    def _make_step_slider(
+        minimum: int,
+        maximum: int,
+        step: int = 1,
+        auto_value: int | None = None,
+        suffix: str = "",
+        label_width: int = 38,
+        tooltip: str = "",
+        formatter: Callable[[int], str] | None = None,
+    ) -> tuple[QHBoxLayout, QSlider, QLabel, QPushButton, QPushButton]:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(3)
+
+        minus_btn = QPushButton("-")
+        minus_btn.setFixedSize(22, 22)
+        minus_btn.setAutoRepeat(True)
+        minus_btn.setAutoRepeatDelay(350)
+        minus_btn.setAutoRepeatInterval(60)
+        minus_btn.setStyleSheet("padding: 0px; font-weight: 700;")
+
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(int(minimum), int(maximum))
+        slider.setSingleStep(int(step))
+        slider.setPageStep(max(int(step), (int(maximum) - int(minimum)) // 10))
+
+        plus_btn = QPushButton("+")
+        plus_btn.setFixedSize(22, 22)
+        plus_btn.setAutoRepeat(True)
+        plus_btn.setAutoRepeatDelay(350)
+        plus_btn.setAutoRepeatInterval(60)
+        plus_btn.setStyleSheet("padding: 0px; font-weight: 700;")
+
+        val_lbl = QLabel()
+        val_lbl.setFixedWidth(int(label_width))
+        val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        val_lbl.setStyleSheet("color: #CBD5E1; font-weight: 600;")
+
+        if tooltip:
+            slider.setToolTip(tooltip)
+            minus_btn.setToolTip(tooltip)
+            plus_btn.setToolTip(tooltip)
+
+        def _fmt(v: int) -> str:
+            if formatter is not None:
+                return formatter(v)
+            if auto_value is not None and v == auto_value:
+                return "Oto"
+            return f"{v}{suffix}"
+
+        def _step_by(delta: int) -> None:
+            nxt = max(int(minimum), min(int(maximum), slider.value() + delta))
+            slider.setValue(nxt)
+
+        minus_btn.clicked.connect(lambda: _step_by(-int(step)))
+        plus_btn.clicked.connect(lambda: _step_by(int(step)))
+        slider.valueChanged.connect(lambda v: val_lbl.setText(_fmt(v)))
+        val_lbl.setText(_fmt(slider.value()))
+
+        row.addWidget(minus_btn)
+        row.addWidget(slider, 1)
+        row.addWidget(plus_btn)
+        row.addWidget(val_lbl)
+        return row, slider, val_lbl, minus_btn, plus_btn
 
     def _build_camera_tab(self) -> None:
         w = QWidget()
@@ -170,38 +269,61 @@ class ControlPanel(QFrame):
 
         gb_uvc = QGroupBox("Mikroskop Görüntü (UVC)")
         uform = QFormLayout(gb_uvc)
+        uform.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         uform.setSpacing(6)
-        br_row = QHBoxLayout()
-        self.brightness_slider = QSlider(Qt.Orientation.Horizontal)
-        self.brightness_slider.setRange(-64, 64)
-        self.brightness_lbl = QLabel("0")
-        self.brightness_lbl.setFixedWidth(28)
-        br_row.addWidget(self.brightness_slider)
-        br_row.addWidget(self.brightness_lbl)
-        self.exposure_spin = QSpinBox()
-        self.exposure_spin.setRange(-13, 0)
-        self.exposure_spin.setToolTip("0 = Otomatik pozlama, -1..-13 = Manuel")
-        self.contrast_spin = QSpinBox()
-        self.contrast_spin.setRange(-1, 100)
-        self.contrast_spin.setSpecialValueText("Oto")
-        self.saturation_spin = QSpinBox()
-        self.saturation_spin.setRange(-1, 100)
-        self.saturation_spin.setSpecialValueText("Oto")
-        self.sharpness_spin = QSpinBox()
-        self.sharpness_spin.setRange(-1, 100)
-        self.sharpness_spin.setSpecialValueText("Oto")
+
+        preset_row = QHBoxLayout()
+        preset_row.setContentsMargins(0, 0, 0, 0)
+        preset_row.setSpacing(4)
+        self.uvc_preset_solder_btn = QPushButton("Parlak Lehim")
+        self.uvc_preset_pcb_btn = QPushButton("Mat PCB")
+        self.uvc_preset_bga_btn = QPushButton("BGA Yakın")
+        for btn, tip in (
+            (self.uvc_preset_solder_btn, "Parlak lehim yansımasını azaltır (düşük parlaklık/pozlama)"),
+            (self.uvc_preset_pcb_btn, "Standart mat anakart incelemesi için dengeli ışık"),
+            (self.uvc_preset_bga_btn, "Yüksek keskinlik ve kontrast ile BGA/pin inceleme"),
+        ):
+            btn.setStyleSheet("padding: 3px 4px; font-size: 11px;")
+            btn.setToolTip(tip)
+            preset_row.addWidget(btn)
+
+        br_row, self.brightness_slider, self.brightness_lbl, self.brightness_minus_btn, self.brightness_plus_btn = self._make_step_slider(
+            -64, 64, step=1, label_width=34
+        )
+        ex_row, self.exposure_slider, self.exposure_lbl, self.exposure_minus_btn, self.exposure_plus_btn = self._make_step_slider(
+            -13,
+            0,
+            step=1,
+            auto_value=0,
+            label_width=34,
+            tooltip="0 = Otomatik pozlama, -1..-13 = Manuel",
+        )
+        self.exposure_slider.setValue(0)
+        ct_row, self.contrast_slider, self.contrast_lbl, self.contrast_minus_btn, self.contrast_plus_btn = self._make_step_slider(
+            -1, 100, step=1, auto_value=-1, label_width=34
+        )
+        sat_row, self.saturation_slider, self.saturation_lbl, self.saturation_minus_btn, self.saturation_plus_btn = self._make_step_slider(
+            -1, 100, step=1, auto_value=-1, label_width=34
+        )
+        sh_row, self.sharpness_slider, self.sharpness_lbl, self.sharpness_minus_btn, self.sharpness_plus_btn = self._make_step_slider(
+            -1, 100, step=1, auto_value=-1, label_width=34
+        )
 
         wb_row = QHBoxLayout()
+        wb_row.setContentsMargins(0, 0, 0, 0)
+        wb_row.setSpacing(4)
         self.wb_auto_chk = QCheckBox("Oto")
         self.wb_auto_chk.setChecked(True)
-        self.wb_temp_spin = QSpinBox()
-        self.wb_temp_spin.setRange(2800, 6500)
-        self.wb_temp_spin.setSingleStep(100)
-        self.wb_temp_spin.setSuffix(" K")
-        self.wb_temp_spin.setValue(4500)
-        self.wb_temp_spin.setEnabled(False)
+        wb_sl_row, self.wb_temp_slider, self.wb_temp_lbl, self.wb_temp_minus_btn, self.wb_temp_plus_btn = self._make_step_slider(
+            2800, 6500, step=100, suffix="K", label_width=44
+        )
+        self.wb_temp_slider.setValue(4500)
+        self.wb_temp_slider.setEnabled(False)
+        self.wb_temp_minus_btn.setEnabled(False)
+        self.wb_temp_plus_btn.setEnabled(False)
+        self.wb_temp_lbl.setText("Oto")
         wb_row.addWidget(self.wb_auto_chk)
-        wb_row.addWidget(self.wb_temp_spin)
+        wb_row.addLayout(wb_sl_row, 1)
 
         self.powerline_combo = self._configure_combo(QComboBox())
         self.powerline_combo.addItem("50 Hz (TR/EU)", 50)
@@ -220,12 +342,13 @@ class ControlPanel(QFrame):
         uvc_btn_row.addWidget(self.driver_settings_btn)
         uvc_btn_row.addWidget(self.uvc_reset_btn)
 
+        uform.addRow("Işık Modu:", preset_row)
         uform.addRow("Parlaklık:", br_row)
-        uform.addRow("Pozlama (0=Oto):", self.exposure_spin)
-        uform.addRow("Kontrast:", self.contrast_spin)
-        uform.addRow("Doygunluk:", self.saturation_spin)
-        uform.addRow("Keskinlik:", self.sharpness_spin)
-        uform.addRow("Beyaz Dengesi:", wb_row)
+        uform.addRow("Pozlama:", ex_row)
+        uform.addRow("Kontrast:", ct_row)
+        uform.addRow("Doygunluk:", sat_row)
+        uform.addRow("Keskinlik:", sh_row)
+        uform.addRow("Beyaz D.:", wb_row)
         uform.addRow("Anti-Flicker:", self.powerline_combo)
         uform.addRow(self.safe_startup_chk)
         uform.addRow(uvc_btn_row)
@@ -237,30 +360,6 @@ class ControlPanel(QFrame):
         self.demo_fault_chk.setChecked(True)
         dlay.addWidget(self.demo_fault_chk)
         lay.addWidget(gb_demo)
-
-        gb_mode = QGroupBox("Görüntüleme Modları (F1–F6)")
-        glay = QGridLayout(gb_mode)
-        glay.setSpacing(6)
-        self.mode_buttons: dict[DisplayMode, QPushButton] = {}
-        specs = [
-            (DisplayMode.SPLIT_SCREEN, "F1 Yan Yana", 0, 0),
-            (DisplayMode.OVERLAY, "F2 Bindirme", 0, 1),
-            (DisplayMode.PIP, "F3 PiP Pencere", 1, 0),
-            (DisplayMode.MICROSCOPE_ONLY, "F4 Sadece 4K", 1, 1),
-            (DisplayMode.SPLIT_FREEZE, "F5 Kıyaslama", 2, 0),
-            (DisplayMode.THERMAL_ONLY, "F6 Sadece Termal", 2, 1),
-        ]
-        for mode, txt, r, c in specs:
-            btn = QPushButton(txt)
-            btn.setCheckable(True)
-            btn.clicked.connect(lambda _checked, m=mode: self.display_mode_requested.emit(m))
-            glay.addWidget(btn, r, c)
-            self.mode_buttons[mode] = btn
-
-        self.split_ref_btn = QPushButton("Referans Karesi Al")
-        self.split_ref_btn.setObjectName("CyanBtn")
-        glay.addWidget(self.split_ref_btn, 3, 0, 1, 2)
-        lay.addWidget(gb_mode)
         lay.addStretch(1)
 
         self.micro_combo.currentIndexChanged.connect(self._emit_camera_change)
@@ -273,15 +372,18 @@ class ControlPanel(QFrame):
         self.thermal_flip_h_chk.toggled.connect(self._emit_camera_transform_change)
         self.thermal_flip_v_chk.toggled.connect(self._emit_camera_transform_change)
         self.thermal_rot_combo.currentIndexChanged.connect(self._emit_camera_transform_change)
-        self.brightness_slider.valueChanged.connect(self._on_uvc_changed)
-        self.exposure_spin.valueChanged.connect(self._on_uvc_changed)
-        self.contrast_spin.valueChanged.connect(self._on_uvc_changed)
-        self.saturation_spin.valueChanged.connect(self._on_uvc_changed)
-        self.sharpness_spin.valueChanged.connect(self._on_uvc_changed)
+        self.brightness_slider.valueChanged.connect(self._on_uvc_slider_changed)
+        self.exposure_slider.valueChanged.connect(self._on_uvc_slider_changed)
+        self.contrast_slider.valueChanged.connect(self._on_uvc_slider_changed)
+        self.saturation_slider.valueChanged.connect(self._on_uvc_slider_changed)
+        self.sharpness_slider.valueChanged.connect(self._on_uvc_slider_changed)
+        self.wb_temp_slider.valueChanged.connect(self._on_uvc_slider_changed)
         self.wb_auto_chk.toggled.connect(self._on_uvc_changed)
-        self.wb_temp_spin.valueChanged.connect(self._on_uvc_changed)
         self.powerline_combo.currentIndexChanged.connect(self._on_uvc_changed)
         self.safe_startup_chk.toggled.connect(self._on_uvc_changed)
+        self.uvc_preset_solder_btn.clicked.connect(lambda: self.apply_uvc_preset("Parlak Lehim"))
+        self.uvc_preset_pcb_btn.clicked.connect(lambda: self.apply_uvc_preset("Mat PCB"))
+        self.uvc_preset_bga_btn.clicked.connect(lambda: self.apply_uvc_preset("BGA Yakın"))
         self.driver_settings_btn.clicked.connect(self.camera_driver_settings_requested)
         self.uvc_reset_btn.clicked.connect(self.camera_uvc_reset_requested)
         self.refresh_cams_btn.clicked.connect(self.refresh_cameras_requested)
@@ -289,7 +391,6 @@ class ControlPanel(QFrame):
             lambda checked: not self._block_signals and self.kiosk_mode_pref_changed.emit(checked)
         )
         self.demo_fault_chk.toggled.connect(self.demo_fault_toggled)
-        self.split_ref_btn.clicked.connect(self.split_freeze_capture_requested)
 
         self.tabs.addTab(self._wrap_scroll(w), "Kamera")
 
@@ -301,15 +402,18 @@ class ControlPanel(QFrame):
 
         gb_vis = QGroupBox("Görünüm ve Palet")
         form = QFormLayout(gb_vis)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.setSpacing(6)
 
-        op_row = QHBoxLayout()
-        self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self.opacity_slider.setRange(0, 100)
-        self.opacity_lbl = QLabel("55%")
-        self.opacity_lbl.setFixedWidth(38)
-        op_row.addWidget(self.opacity_slider)
-        op_row.addWidget(self.opacity_lbl)
-        form.addRow("Opaklık (- / +):", op_row)
+        op_row, self.opacity_slider, self.opacity_lbl, self.opacity_minus_btn, self.opacity_plus_btn = self._make_step_slider(
+            0,
+            100,
+            step=5,
+            suffix="%",
+            label_width=38,
+            tooltip="Termal katman opaklığı (- / + kısayolları)",
+        )
+        form.addRow("Opaklık:", op_row)
 
         self.palette_combo = self._configure_combo(QComboBox())
         self.palette_combo.addItems(PALETTE_NAMES)
@@ -318,32 +422,60 @@ class ControlPanel(QFrame):
         self.hotspot_chk = QCheckBox("Otomatik Max/Min İşaretçisi (F9)")
         form.addRow(self.hotspot_chk)
 
+        reticle_row = QHBoxLayout()
+        self.reticle_chk = QCheckBox("Merkez Hedef Artısı (C)")
+        self.reticle_reset_btn = QPushButton("Merkez")
+        self.reticle_reset_btn.setFixedWidth(64)
+        self.reticle_reset_btn.setToolTip("Hedefi ekran merkezine sıfırla (Ctrl+Sağ Tık)")
+        reticle_row.addWidget(self.reticle_chk, 1)
+        reticle_row.addWidget(self.reticle_reset_btn)
+        form.addRow(reticle_row)
+
+        self.reticle_sample_combo = self._configure_combo(QComboBox())
+        self.reticle_sample_combo.addItem("3×3 Ortalama (Düşük Gürültü)", 3)
+        self.reticle_sample_combo.addItem("1×1 Tek Piksel", 1)
+        form.addRow("Hedef Örnekleme:", self.reticle_sample_combo)
+
+        self.curve_panel_chk = QCheckBox("Canlı Isınma Grafiği Paneli (G)")
+        form.addRow(self.curve_panel_chk)
+
         self.colorbar_chk = QCheckBox("Renk Skalası (Colorbar)")
         form.addRow(self.colorbar_chk)
 
         span_row = QHBoxLayout()
+        span_row.setContentsMargins(0, 0, 0, 0)
+        span_row.setSpacing(4)
         self.span_lock_chk = QCheckBox("Kilitle")
         self.span_min_spin = QDoubleSpinBox()
         self.span_min_spin.setRange(-20.0, 250.0)
         self.span_min_spin.setDecimals(0)
         self.span_min_spin.setSuffix("°")
+        self.span_min_spin.setMinimumWidth(52)
         self.span_max_spin = QDoubleSpinBox()
         self.span_max_spin.setRange(-10.0, 300.0)
         self.span_max_spin.setDecimals(0)
         self.span_max_spin.setSuffix("°")
+        self.span_max_spin.setMinimumWidth(52)
         span_row.addWidget(self.span_lock_chk)
-        span_row.addWidget(self.span_min_spin)
-        span_row.addWidget(self.span_max_spin)
+        span_row.addWidget(self.span_min_spin, 1)
+        span_row.addWidget(self.span_max_spin, 1)
         form.addRow("Aralık Kilidi:", span_row)
         lay.addWidget(gb_vis)
 
         gb_rad = QGroupBox("Radyometrik Kalibrasyon && Alarm")
         rform = QFormLayout(gb_rad)
+        rform.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        rform.setSpacing(6)
 
-        self.emissivity_spin = QDoubleSpinBox()
-        self.emissivity_spin.setRange(0.10, 1.00)
-        self.emissivity_spin.setSingleStep(0.01)
-        self.emissivity_spin.setDecimals(2)
+        em_row, self.emissivity_slider, self.emissivity_lbl, self.emissivity_minus_btn, self.emissivity_plus_btn = self._make_step_slider(
+            10,
+            100,
+            step=1,
+            label_width=38,
+            tooltip="Yüzey yayım katsayısı (Mat PCB: 0.92, Parlak Lehim: 0.30)",
+            formatter=lambda v: f"{v / 100.0:.2f}",
+        )
+        self.emissivity_slider.setValue(95)
 
         self.ambient_spin = QDoubleSpinBox()
         self.ambient_spin.setRange(-20.0, 80.0)
@@ -362,7 +494,7 @@ class ControlPanel(QFrame):
         alarm_row.addWidget(self.alarm_chk)
         alarm_row.addWidget(self.alarm_spin)
 
-        rform.addRow("Emissivity:", self.emissivity_spin)
+        rform.addRow("Emissivity:", em_row)
         rform.addRow("Ortam Sıcaklığı:", self.ambient_spin)
         rform.addRow("Kalibrasyon Ofseti:", self.offset_spin)
         rform.addRow("Sıcaklık Alarmı:", alarm_row)
@@ -373,7 +505,6 @@ class ControlPanel(QFrame):
         alarm_opt_row.addWidget(self.alarm_sound_chk)
         alarm_opt_row.addWidget(self.alarm_auto_snap_chk)
         rform.addRow("Alarm Eylemi:", alarm_opt_row)
-        lay.addWidget(gb_rad)
         lay.addWidget(gb_rad)
 
         gb_adv = QGroupBox("Akıllı Teşhis (İzoterm / ΔT / MSX)")
@@ -395,6 +526,23 @@ class ControlPanel(QFrame):
         msx_row.addWidget(self.msx_chk)
         msx_row.addWidget(self.msx_slider)
         alay.addLayout(msx_row)
+
+        pk_row = QHBoxLayout()
+        pk_row.setSpacing(4)
+        self.peak_hold_chk = QCheckBox("Tepe Tut (P)")
+        self.peak_hold_chk.setToolTip("Kısa anlık ısı sıçramalarını ekranda iz olarak tutar")
+        self.peak_hold_decay_combo = self._configure_combo(QComboBox())
+        self.peak_hold_decay_combo.setMinimumContentsLength(6)
+        self.peak_hold_decay_combo.addItem("5 sn", 5.0)
+        self.peak_hold_decay_combo.addItem("10 sn", 10.0)
+        self.peak_hold_decay_combo.addItem("Sonsuz", 0.0)
+        self.peak_hold_decay_combo.setCurrentIndex(1)
+        self.peak_hold_reset_btn = QPushButton("Sıfırla")
+        self.peak_hold_reset_btn.setFixedWidth(54)
+        pk_row.addWidget(self.peak_hold_chk)
+        pk_row.addWidget(self.peak_hold_decay_combo, 1)
+        pk_row.addWidget(self.peak_hold_reset_btn)
+        alay.addLayout(pk_row)
 
         dt_row = QHBoxLayout()
         self.delta_take_btn = QPushButton("ΔT Referans Al")
@@ -421,20 +569,23 @@ class ControlPanel(QFrame):
         pin_row.addWidget(self.spot_clear_btn)
         alay.addLayout(pin_row)
         lay.addWidget(gb_adv)
-
-        self.sparkline = TempSparklineWidget()
-        lay.addWidget(self.sparkline)
         lay.addStretch(1)
 
         # Signals
         self.opacity_slider.valueChanged.connect(self._on_thermal_changed)
         self.palette_combo.currentIndexChanged.connect(self._on_thermal_changed)
         self.hotspot_chk.toggled.connect(self._on_thermal_changed)
+        self.reticle_chk.toggled.connect(self._on_thermal_changed)
+        self.reticle_sample_combo.currentIndexChanged.connect(self._on_thermal_changed)
+        self.reticle_reset_btn.clicked.connect(self.reticle_reset_requested)
+        self.curve_panel_chk.toggled.connect(
+            lambda checked: not self._block_signals and self.curve_panel_toggled.emit(checked)
+        )
         self.colorbar_chk.toggled.connect(self._on_thermal_changed)
         self.span_lock_chk.toggled.connect(self._on_thermal_changed)
         self.span_min_spin.valueChanged.connect(self._on_thermal_changed)
         self.span_max_spin.valueChanged.connect(self._on_thermal_changed)
-        self.emissivity_spin.valueChanged.connect(self._on_thermal_changed)
+        self.emissivity_slider.valueChanged.connect(self._on_thermal_changed)
         self.ambient_spin.valueChanged.connect(self._on_thermal_changed)
         self.offset_spin.valueChanged.connect(self._on_thermal_changed)
         self.alarm_chk.toggled.connect(self._on_thermal_changed)
@@ -445,6 +596,9 @@ class ControlPanel(QFrame):
         self.isotherm_spin.valueChanged.connect(self._on_thermal_changed)
         self.msx_chk.toggled.connect(self._on_thermal_changed)
         self.msx_slider.valueChanged.connect(self._on_thermal_changed)
+        self.peak_hold_chk.toggled.connect(self._on_thermal_changed)
+        self.peak_hold_decay_combo.currentIndexChanged.connect(self._on_thermal_changed)
+        self.peak_hold_reset_btn.clicked.connect(self.peak_hold_reset_requested)
 
         self.delta_take_btn.clicked.connect(self.delta_capture_requested)
         self.delta_clear_btn.clicked.connect(self.delta_clear_requested)
@@ -490,24 +644,30 @@ class ControlPanel(QFrame):
 
         gb_dof = QGroupBox("Paralaks && Perspektif Ayarları")
         form = QFormLayout(gb_dof)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.setSpacing(6)
 
-        self.align_x_spin = QSpinBox()
-        self.align_x_spin.setRange(-800, 800)
-        self.align_x_spin.setSuffix(" px")
-
-        self.align_y_spin = QSpinBox()
-        self.align_y_spin.setRange(-800, 800)
-        self.align_y_spin.setSuffix(" px")
-
-        self.align_scale_spin = QDoubleSpinBox()
-        self.align_scale_spin.setRange(0.20, 3.00)
-        self.align_scale_spin.setSingleStep(0.02)
-        self.align_scale_spin.setSuffix(" x")
-
-        self.align_rot_spin = QDoubleSpinBox()
-        self.align_rot_spin.setRange(-180.0, 180.0)
-        self.align_rot_spin.setSingleStep(0.5)
-        self.align_rot_spin.setSuffix(" °")
+        ax_row, self.align_x_slider, self.align_x_lbl, self.align_x_minus_btn, self.align_x_plus_btn = self._make_step_slider(
+            -400, 400, step=1, suffix=" px", label_width=48
+        )
+        ay_row, self.align_y_slider, self.align_y_lbl, self.align_y_minus_btn, self.align_y_plus_btn = self._make_step_slider(
+            -400, 400, step=1, suffix=" px", label_width=48
+        )
+        as_row, self.align_scale_slider, self.align_scale_lbl, self.align_scale_minus_btn, self.align_scale_plus_btn = self._make_step_slider(
+            20,
+            300,
+            step=2,
+            label_width=48,
+            formatter=lambda v: f"{v / 100.0:.2f}x",
+        )
+        self.align_scale_slider.setValue(100)
+        ar_row, self.align_rot_slider, self.align_rot_lbl, self.align_rot_minus_btn, self.align_rot_plus_btn = self._make_step_slider(
+            -360,
+            360,
+            step=1,
+            label_width=48,
+            formatter=lambda v: f"{v / 2.0:.1f}°",
+        )
 
         flip_row = QHBoxLayout()
         self.flip_h_chk = QCheckBox("Yatay Ayna")
@@ -515,11 +675,15 @@ class ControlPanel(QFrame):
         flip_row.addWidget(self.flip_h_chk)
         flip_row.addWidget(self.flip_v_chk)
 
-        form.addRow("X Kaydırma:", self.align_x_spin)
-        form.addRow("Y Kaydırma:", self.align_y_spin)
-        form.addRow("Ölçek:", self.align_scale_spin)
-        form.addRow("Döndürme:", self.align_rot_spin)
+        form.addRow("X Kaydırma:", ax_row)
+        form.addRow("Y Kaydırma:", ay_row)
+        form.addRow("Ölçek:", as_row)
+        form.addRow("Döndürme:", ar_row)
         form.addRow("Ayna:", flip_row)
+        hint_lbl = QLabel("İpucu: Görüntüde Alt+Sürükle (X/Y), Alt+Tekerlek (Ölçek)")
+        hint_lbl.setWordWrap(True)
+        hint_lbl.setStyleSheet("color:#94A3B8; font-size:11px;")
+        form.addRow(hint_lbl)
         lay.addWidget(gb_dof)
 
         self.homography_edit_btn = QPushButton("4-Nokta Köşeleri Sürükle")
@@ -542,10 +706,10 @@ class ControlPanel(QFrame):
         self.align_add_btn.clicked.connect(self.alignment_profile_add)
         self.align_del_btn.clicked.connect(self.alignment_profile_delete)
         self.align_mode_combo.currentIndexChanged.connect(self._on_align_changed)
-        self.align_x_spin.valueChanged.connect(self._on_align_changed)
-        self.align_y_spin.valueChanged.connect(self._on_align_changed)
-        self.align_scale_spin.valueChanged.connect(self._on_align_changed)
-        self.align_rot_spin.valueChanged.connect(self._on_align_changed)
+        self.align_x_slider.valueChanged.connect(self._on_align_changed)
+        self.align_y_slider.valueChanged.connect(self._on_align_changed)
+        self.align_scale_slider.valueChanged.connect(self._on_align_changed)
+        self.align_rot_slider.valueChanged.connect(self._on_align_changed)
         self.flip_h_chk.toggled.connect(self._on_align_changed)
         self.flip_v_chk.toggled.connect(self._on_align_changed)
         self.homography_edit_btn.toggled.connect(self.homography_edit_toggled)
@@ -717,28 +881,45 @@ class ControlPanel(QFrame):
             t_rot,
         )
 
-    def _on_uvc_changed(self) -> None:
-        self.brightness_lbl.setText(str(self.brightness_slider.value()))
+    def _sync_wb_controls(self) -> None:
         wb_auto = self.wb_auto_chk.isChecked()
-        self.wb_temp_spin.setEnabled(not wb_auto)
+        self.wb_temp_slider.setEnabled(not wb_auto)
+        self.wb_temp_minus_btn.setEnabled(not wb_auto)
+        self.wb_temp_plus_btn.setEnabled(not wb_auto)
+        self.wb_temp_lbl.setText("Oto" if wb_auto else f"{self.wb_temp_slider.value()}K")
+
+    def _on_uvc_slider_changed(self) -> None:
+        self._sync_wb_controls()
         if not self._block_signals:
-            hz = int(
-                self.powerline_combo.currentData()
-                if self.powerline_combo.currentData() is not None
-                else 50
-            )
-            self.camera_uvc_changed.emit(
-                {
-                    "brightness": self.brightness_slider.value(),
-                    "exposure": self.exposure_spin.value(),
-                    "contrast": self.contrast_spin.value(),
-                    "saturation": self.saturation_spin.value(),
-                    "sharpness": self.sharpness_spin.value(),
-                    "wb_temp": 0 if wb_auto else self.wb_temp_spin.value(),
-                    "powerline_hz": hz,
-                    "safe_startup_1080p": self.safe_startup_chk.isChecked(),
-                }
-            )
+            self._uvc_debounce_timer.start()
+
+    def _on_uvc_changed(self) -> None:
+        self._sync_wb_controls()
+        if not self._block_signals:
+            self._uvc_debounce_timer.stop()
+            self._emit_uvc_now()
+
+    def _emit_uvc_now(self) -> None:
+        if self._block_signals:
+            return
+        wb_auto = self.wb_auto_chk.isChecked()
+        hz = int(
+            self.powerline_combo.currentData()
+            if self.powerline_combo.currentData() is not None
+            else 50
+        )
+        self.camera_uvc_changed.emit(
+            {
+                "brightness": self.brightness_slider.value(),
+                "exposure": self.exposure_slider.value(),
+                "contrast": self.contrast_slider.value(),
+                "saturation": self.saturation_slider.value(),
+                "sharpness": self.sharpness_slider.value(),
+                "wb_temp": 0 if wb_auto else self.wb_temp_slider.value(),
+                "powerline_hz": hz,
+                "safe_startup_1080p": self.safe_startup_chk.isChecked(),
+            }
+        )
 
     def selected_camera_devices(self) -> tuple[CameraDevice | None, CameraDevice | None]:
         m_dev = self.micro_combo.currentData()
@@ -748,9 +929,28 @@ class ControlPanel(QFrame):
             t_dev if isinstance(t_dev, CameraDevice) else None,
         )
 
+    def apply_uvc_preset(self, preset_name: str) -> None:
+        preset = self.UVC_PRESETS.get(preset_name)
+        if not preset:
+            return
+        self._block_signals = True
+        try:
+            self.brightness_slider.setValue(int(preset["brightness"]))
+            self.exposure_slider.setValue(int(preset["exposure"]))
+            self.contrast_slider.setValue(int(preset["contrast"]))
+            self.saturation_slider.setValue(int(preset["saturation"]))
+            self.sharpness_slider.setValue(int(preset["sharpness"]))
+            self.wb_auto_chk.setChecked(False)
+            self.wb_temp_slider.setValue(int(preset["wb_temp"]))
+            self._sync_wb_controls()
+        finally:
+            self._block_signals = False
+        self._uvc_debounce_timer.stop()
+        self._emit_uvc_now()
+        self.uvc_preset_applied.emit(preset_name)
+
     def _on_thermal_changed(self) -> None:
         self.opacity_lbl.setText(f"{self.opacity_slider.value()}%")
-        self.sparkline.set_alarm_threshold(self.alarm_spin.value(), self.alarm_chk.isChecked())
         if not self._block_signals:
             self.thermal_params_changed.emit()
 
@@ -788,6 +988,10 @@ class ControlPanel(QFrame):
                     break
         finally:
             self._block_signals = False
+        self._uvc_debounce_timer = QTimer(self)
+        self._uvc_debounce_timer.setSingleShot(True)
+        self._uvc_debounce_timer.setInterval(70)
+        self._uvc_debounce_timer.timeout.connect(self._emit_uvc_now)
 
     def load_config(self, cfg: AppConfig) -> None:
         self._block_signals = True
@@ -806,24 +1010,21 @@ class ControlPanel(QFrame):
             tr_idx = self.thermal_rot_combo.findData(int(cfg.camera.thermal_rotation) % 360)
             if tr_idx >= 0:
                 self.thermal_rot_combo.setCurrentIndex(tr_idx)
+            self._uvc_debounce_timer.stop()
             self.brightness_slider.setValue(int(cfg.camera.microscope_brightness))
-            self.brightness_lbl.setText(str(int(cfg.camera.microscope_brightness)))
-            self.exposure_spin.setValue(int(cfg.camera.microscope_exposure))
-            self.contrast_spin.setValue(int(cfg.camera.microscope_contrast))
-            self.saturation_spin.setValue(int(cfg.camera.microscope_saturation))
-            self.sharpness_spin.setValue(int(cfg.camera.microscope_sharpness))
+            self.exposure_slider.setValue(int(cfg.camera.microscope_exposure))
+            self.contrast_slider.setValue(int(cfg.camera.microscope_contrast))
+            self.saturation_slider.setValue(int(cfg.camera.microscope_saturation))
+            self.sharpness_slider.setValue(int(cfg.camera.microscope_sharpness))
             wb_val = int(cfg.camera.microscope_wb_temp)
             self.wb_auto_chk.setChecked(wb_val <= 0)
-            self.wb_temp_spin.setEnabled(wb_val > 0)
             if wb_val > 0:
-                self.wb_temp_spin.setValue(wb_val)
+                self.wb_temp_slider.setValue(wb_val)
+            self._sync_wb_controls()
             pl_idx = self.powerline_combo.findData(int(cfg.camera.microscope_powerline_hz))
             if pl_idx >= 0:
                 self.powerline_combo.setCurrentIndex(pl_idx)
             self.safe_startup_chk.setChecked(bool(cfg.camera.microscope_safe_startup_1080p))
-            # Mode
-            for m, btn in self.mode_buttons.items():
-                btn.setChecked(m.value == cfg.display_mode)
 
             # Thermal
             th = cfg.thermal
@@ -833,11 +1034,16 @@ class ControlPanel(QFrame):
             if p_idx >= 0:
                 self.palette_combo.setCurrentIndex(p_idx)
             self.hotspot_chk.setChecked(th.hotspot_enabled)
+            self.reticle_chk.setChecked(bool(th.reticle_enabled))
+            rs_idx = self.reticle_sample_combo.findData(int(th.reticle_sample_size))
+            if rs_idx >= 0:
+                self.reticle_sample_combo.setCurrentIndex(rs_idx)
+            self.curve_panel_chk.setChecked(bool(th.curve_panel_visible))
             self.colorbar_chk.setChecked(th.colorbar_enabled)
             self.span_lock_chk.setChecked(th.span_lock_enabled)
             self.span_min_spin.setValue(th.span_min_c)
             self.span_max_spin.setValue(th.span_max_c)
-            self.emissivity_spin.setValue(th.emissivity)
+            self.emissivity_slider.setValue(max(10, min(100, int(round(th.emissivity * 100)))))
             self.ambient_spin.setValue(th.ambient_c)
             self.offset_spin.setValue(th.offset_c)
             self.alarm_chk.setChecked(th.alarm_enabled)
@@ -848,7 +1054,9 @@ class ControlPanel(QFrame):
             self.isotherm_spin.setValue(th.isotherm_threshold_c)
             self.msx_chk.setChecked(th.msx_enabled)
             self.msx_slider.setValue(int(round(th.msx_strength * 100)))
-            self.sparkline.set_alarm_threshold(th.alarm_threshold_c, th.alarm_enabled)
+            self.peak_hold_chk.setChecked(bool(th.peak_hold_enabled))
+            pk_idx = self.peak_hold_decay_combo.findData(float(th.peak_hold_decay_sec))
+            self.peak_hold_decay_combo.setCurrentIndex(pk_idx if pk_idx >= 0 else 1)
 
             # Alignment profiles
             self.align_profile_combo.clear()
@@ -866,14 +1074,21 @@ class ControlPanel(QFrame):
         finally:
             self._block_signals = False
 
+    def set_alignment_fields_silent(self, prof: AlignmentProfile) -> None:
+        self._block_signals = True
+        try:
+            self._set_alignment_fields(prof)
+        finally:
+            self._block_signals = False
+
     def _set_alignment_fields(self, prof: AlignmentProfile) -> None:
         m_idx = self.align_mode_combo.findData(prof.mode)
         if m_idx >= 0:
             self.align_mode_combo.setCurrentIndex(m_idx)
-        self.align_x_spin.setValue(int(round(prof.offset_x)))
-        self.align_y_spin.setValue(int(round(prof.offset_y)))
-        self.align_scale_spin.setValue(prof.scale)
-        self.align_rot_spin.setValue(prof.rotation_deg)
+        self.align_x_slider.setValue(max(-400, min(400, int(round(prof.offset_x)))))
+        self.align_y_slider.setValue(max(-400, min(400, int(round(prof.offset_y)))))
+        self.align_scale_slider.setValue(max(20, min(300, int(round(prof.scale * 100.0)))))
+        self.align_rot_slider.setValue(max(-360, min(360, int(round(prof.rotation_deg * 2.0)))))
         self.flip_h_chk.setChecked(prof.flip_h)
         self.flip_v_chk.setChecked(prof.flip_v)
 
@@ -885,10 +1100,6 @@ class ControlPanel(QFrame):
         g_idx = self.grid_spacing_combo.findData(prof.grid_spacing_mm)
         if g_idx >= 0:
             self.grid_spacing_combo.setCurrentIndex(g_idx)
-
-    def set_active_mode_button(self, mode: DisplayMode) -> None:
-        for m, btn in self.mode_buttons.items():
-            btn.setChecked(m == mode)
 
     def set_active_tool_button(self, tool: InteractionTool) -> None:
         self.tool_none_btn.setChecked(tool == InteractionTool.NONE)

@@ -1,6 +1,12 @@
 """Industrial Dark Theme QSS for ThermalScope."""
 
-INDUSTRIAL_DARK_QSS = """
+from utils.paths import resource_path
+
+_SPIN_UP_ICON = resource_path("assets/icons/spin_up.png").as_posix()
+_SPIN_DOWN_ICON = resource_path("assets/icons/spin_down.png").as_posix()
+
+INDUSTRIAL_DARK_QSS = (
+    """
 QWidget {
     background-color: #121417;
     color: #E2E8F0;
@@ -135,6 +141,47 @@ QComboBox::drop-down {
     width: 20px;
 }
 
+QSpinBox, QDoubleSpinBox {
+    padding: 3px 4px;
+}
+
+QSpinBox::up-button, QDoubleSpinBox::up-button,
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-origin: border;
+    width: 16px;
+    background-color: #262C34;
+    border-left: 1px solid #36404E;
+}
+
+QSpinBox::up-button, QDoubleSpinBox::up-button {
+    subcontrol-position: top right;
+    border-top-right-radius: 3px;
+    border-bottom: 1px solid #36404E;
+}
+
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-position: bottom right;
+    border-bottom-right-radius: 3px;
+}
+
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+    background-color: #334155;
+    border-color: #06B6D4;
+}
+
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    image: url(__SPIN_UP__);
+    width: 8px;
+    height: 8px;
+}
+
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    image: url(__SPIN_DOWN__);
+    width: 8px;
+    height: 8px;
+}
+
 QSlider::groove:horizontal {
     height: 6px;
     background: #262C34;
@@ -202,3 +249,6 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0px;
 }
 """
+    .replace("__SPIN_UP__", _SPIN_UP_ICON)
+    .replace("__SPIN_DOWN__", _SPIN_DOWN_ICON)
+)

@@ -72,6 +72,13 @@ class ThermalConfig:
     span_max_c: float = 90.0
     alarm_sound_enabled: bool = False
     alarm_auto_snapshot: bool = False
+    reticle_enabled: bool = True
+    reticle_sample_size: int = 3
+    curve_panel_visible: bool = True
+    curve_window_sec: int = 60
+    curve_auto_trigger: bool = False
+    peak_hold_enabled: bool = False
+    peak_hold_decay_sec: float = 10.0
 
 
 @dataclass
@@ -110,6 +117,19 @@ class ReportDefaults:
     company_name: str = "ThermalScope Elektronik Lab"
     technician: str = "Baş Teknisyen"
     logo_path: str = ""
+    recent_devices: list[str] = field(default_factory=list)
+    recent_faults: list[str] = field(default_factory=list)
+    recent_repairs: list[str] = field(default_factory=list)
+
+    @staticmethod
+    def push_mru(items: list[str], value: str, max_items: int = 12) -> list[str]:
+        clean = str(value).strip()
+        base = [str(x).strip() for x in items if str(x).strip()]
+        if not clean:
+            return base[:max_items]
+        key = clean.lower()
+        deduped = [clean] + [x for x in base if x.lower() != key]
+        return deduped[:max_items]
 
 
 @dataclass
@@ -193,6 +213,13 @@ class ConfigManager:
             cfg.thermal = _filter_dataclass(ThermalConfig, raw["thermal"])
         if isinstance(raw.get("report_defaults"), dict):
             cfg.report_defaults = _filter_dataclass(ReportDefaults, raw["report_defaults"])
+            rd = cfg.report_defaults
+            for attr in ("recent_devices", "recent_faults", "recent_repairs"):
+                val = getattr(rd, attr, [])
+                if isinstance(val, list):
+                    setattr(rd, attr, [str(x).strip() for x in val if str(x).strip()][:12])
+                else:
+                    setattr(rd, attr, [])
 
         align_raw = raw.get("alignment_profiles")
         if isinstance(align_raw, dict) and align_raw:
