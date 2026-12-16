@@ -42,6 +42,7 @@ class CameraConfig:
     microscope_wb_temp: int = 0
     microscope_powerline_hz: int = 50
     microscope_safe_startup_1080p: bool = True
+    auto_power_by_mode: bool = True
     thermal_index: int = -102
     thermal_name: str = "Demo: InfiRay P2 Pro Y16 (Sanal)"
     thermal_device_name: str = ""

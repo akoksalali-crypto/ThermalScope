@@ -579,3 +579,58 @@ def test_microscope_startup_warmup_prevents_premature_reset(monkeypatch):
         assert (ct_mod.cv2.CAP_PROP_SETTINGS, 1) in state["cap_sets"]
     finally:
         thread.stop()
+
+
+def test_thermal_prefers_msmf_radiometric_over_dshow_bgr(monkeypatch):
+    from core.thermal_parser import ThermalParser
+
+    # Simulate DirectShow returning BGR (384,256,3) and MSMF returning raw (1, 196608) uint8
+    dshow_bgr = np.zeros((384, 256, 3), dtype=np.uint8)
+    msmf_raw = np.zeros((384, 256, 2), dtype=np.uint8)
+    raw_u16 = np.full((192, 256), int((25.0 + 273.15) * 64), dtype="<u2")
+    raw_u16[40, 80] = int((78.0 + 273.15) * 64)
+    msmf_raw[192:] = raw_u16.view(np.uint8).reshape(192, 256, 2)
+    msmf_flat = msmf_raw.reshape(1, 196608)
+
+    class FakeBackendCap:
+        def __init__(self, idx, backend):
+            self.backend = backend
+            self.opened = True
+
+        def isOpened(self):
+            return self.opened
+
+        def set(self, prop, val):
+            return True
+
+        def read(self):
+            if self.backend == ct_mod.cv2.CAP_MSMF:
+                return True, msmf_flat.copy()
+            return True, dshow_bgr.copy()
+
+        def release(self):
+            self.opened = False
+
+    monkeypatch.setattr(ct_mod.cv2, "VideoCapture", FakeBackendCap)
+    monkeypatch.setattr(ThermalThread, "_resolve_msmf_index", staticmethod(lambda idx, p, vp: idx))
+
+    thread = ThermalThread()
+    thread.configure(1, device_name="USB Camera", vid_pid="0BDA:5830")
+    thread.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        raw = None
+        while time.monotonic() < deadline:
+            raw, _ = thread.get_latest_raw()
+            if thread.is_connected() and raw is not None:
+                break
+            time.sleep(0.02)
+        assert thread.is_connected() is True
+        assert raw is not None
+        assert ThermalParser.is_radiometric_raw(raw) is True
+        tf = ThermalParser.parse_frame(raw)
+        assert tf.raw_radiometric is True
+        assert tf.max_c > 75.0
+        assert tf.max_pos == (80, 40)
+    finally:
+        thread.stop()

@@ -88,6 +88,24 @@ class ThermalParser:
     P2_HALF_HEIGHT = 192
     P2_TOTAL_HEIGHT = 384
 
+    @classmethod
+    def is_radiometric_raw(cls, raw_frame: Optional[np.ndarray]) -> bool:
+        """Return True when raw_frame carries 16-bit P2 Pro radiometric data."""
+        if raw_frame is None or raw_frame.size == 0:
+            return False
+        if (
+            raw_frame.dtype == np.uint8
+            and raw_frame.size == cls.P2_TOTAL_HEIGHT * cls.P2_WIDTH * 2
+        ):
+            return True
+        if (
+            raw_frame.dtype == np.uint16
+            and raw_frame.ndim == 2
+            and raw_frame.shape == (cls.P2_TOTAL_HEIGHT, cls.P2_WIDTH)
+        ):
+            return True
+        return False
+
     @staticmethod
     def _decode_yuy2_preview(top_yuy2: np.ndarray) -> np.ndarray:
         try:
@@ -136,12 +154,11 @@ class ThermalParser:
             blank = np.zeros((cls.P2_HALF_HEIGHT, cls.P2_WIDTH, 3), dtype=np.uint8)
             return ThermalFrame(blank, None, False, 0.0, 0.0, (0, 0), (0, 0), False)
 
-        # Case 1: Flat raw YUY2 buffer (1, 196608) from CAP_PROP_CONVERT_RGB=0
+        # Case 1: Flat or reshaped raw YUY2+Y16 buffer (196608 uint8 bytes) from CONVERT_RGB=0
         if (
-            raw_frame.ndim == 2
-            and raw_frame.shape[0] == 1
-            and raw_frame.shape[1] == cls.P2_TOTAL_HEIGHT * cls.P2_WIDTH * 2
-            and raw_frame.dtype == np.uint8
+            raw_frame.dtype == np.uint8
+            and raw_frame.size == cls.P2_TOTAL_HEIGHT * cls.P2_WIDTH * 2
+            and raw_frame.shape != (cls.P2_TOTAL_HEIGHT, cls.P2_WIDTH, 2)
         ):
             raw_frame = raw_frame.reshape(cls.P2_TOTAL_HEIGHT, cls.P2_WIDTH, 2)
 

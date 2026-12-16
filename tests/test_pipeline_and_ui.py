@@ -128,6 +128,35 @@ def test_headless_main_window_smoke(tmp_path, monkeypatch):
         assert win.cfg.camera.microscope_contrast == -1
         assert win.cfg.camera.microscope_wb_temp == 0
 
+        # Verify automatic mode-based camera power management (F1 sleeps thermal, F2 sleeps 4K)
+        win.set_display_mode(DisplayMode.MICROSCOPE_ONLY)
+        win.thermal_thread.msleep(120)
+        app.processEvents()
+        assert win.thermal_thread.is_connected() is False
+        assert win.micro_thread.is_connected() is True
+
+        win.set_display_mode(DisplayMode.THERMAL_ONLY)
+        win.micro_thread.msleep(120)
+        win.thermal_thread.msleep(120)
+        app.processEvents()
+        assert win.micro_thread.is_connected() is False
+        assert win.thermal_thread.is_connected() is True
+
+        win.set_display_mode(DisplayMode.OVERLAY)
+        win.micro_thread.msleep(120)
+        app.processEvents()
+        assert win.micro_thread.is_connected() is True
+        assert win.thermal_thread.is_connected() is True
+
+        win._on_auto_power_mode_changed(False)
+        win.set_display_mode(DisplayMode.MICROSCOPE_ONLY)
+        win.thermal_thread.msleep(120)
+        app.processEvents()
+        assert win.cfg.camera.auto_power_by_mode is False
+        assert win.thermal_thread.is_connected() is True
+        win._on_auto_power_mode_changed(True)
+        win.set_display_mode(DisplayMode.OVERLAY)
+
         win.viewport.show_toast("Test Toast", 500)
         assert win.viewport._toast_text == "Test Toast"
         win.open_shortcuts_help()
@@ -236,6 +265,7 @@ def test_span_lock_rotation_colorbar_spot_pins_and_config(tmp_path):
     cfg.camera.microscope_wb_temp = 4600
     cfg.camera.microscope_powerline_hz = 60
     cfg.camera.microscope_safe_startup_1080p = False
+    cfg.camera.auto_power_by_mode = False
     cfg.thermal.colorbar_enabled = False
     cfg.thermal.span_lock_enabled = True
     cfg.thermal.span_min_c = 25.0
@@ -255,6 +285,7 @@ def test_span_lock_rotation_colorbar_spot_pins_and_config(tmp_path):
     assert reloaded.camera.microscope_wb_temp == 4600
     assert reloaded.camera.microscope_powerline_hz == 60
     assert reloaded.camera.microscope_safe_startup_1080p is False
+    assert reloaded.camera.auto_power_by_mode is False
     assert reloaded.thermal.colorbar_enabled is False
     assert reloaded.thermal.span_lock_enabled is True
     assert reloaded.thermal.span_min_c == 25.0

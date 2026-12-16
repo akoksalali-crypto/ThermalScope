@@ -18,9 +18,11 @@ from core.camera_discovery import (
     resolve_camera_device,
 )
 from core.demo_simulator import DemoMicroscopeGenerator, DemoP2ProGenerator
+from core.thermal_parser import ThermalParser
 from utils.uvc_control import set_dshow_powerline_frequency
 
 WAITING_MESSAGE = "Kamera Bağlantısı Bekleniyor / Yeniden Bağlanıyor..."
+SLEEP_MESSAGE = "Kamera Kapatıldı (Güç Tasarrufu)"
 IDLE_STATUS_MICRO = "Mikroskop: Boşta — Kamera Bağlantısı Bekleniyor..."
 IDLE_STATUS_THERMAL = "Termal: Boşta — Kamera Bağlantısı Bekleniyor..."
 
@@ -323,7 +325,9 @@ class MicroscopeThread(QThread):
                     cap = None
                 consecutive_failures = 0
                 tried_direct_open = False
-                self.status_changed.emit("Mikroskop: Uykuda", 0.0)
+                had_valid_frame = False
+                self._set_conn_state(False, SLEEP_MESSAGE, idle=True)
+                self.status_changed.emit("Mikroskop: Kapalı (Güç Tasarrufu)", 0.0)
                 self._cfg_event.wait(0.25)
                 self._cfg_event.clear()
                 continue
@@ -616,23 +620,67 @@ class ThermalThread(QThread):
         if changed:
             self.connection_state_changed.emit(connected, msg)
 
+    @staticmethod
+    def _resolve_msmf_index(dshow_index: int, dev_path: str, vid_pid: str) -> int:
+        """Resolve matching CAP_MSMF camera index by device path or VID:PID."""
+        try:
+            from cv2_enumerate_cameras import enumerate_cameras as enum_backend
+
+            msmf_cams = list(enum_backend(cv2.CAP_MSMF))
+        except Exception:
+            return dshow_index
+
+        norm_path = dev_path.strip().lower()
+        norm_vp = vid_pid.strip().upper()
+        if norm_path:
+            for cam in msmf_cams:
+                cpath = str(getattr(cam, "path", "") or "").strip().lower()
+                if cpath and cpath == norm_path:
+                    return int(cam.index)
+        if norm_vp:
+            for cam in msmf_cams:
+                vid = getattr(cam, "vid", None)
+                pid = getattr(cam, "pid", None)
+                cvp = f"{vid:04X}:{pid:04X}" if (vid is not None and pid is not None) else ""
+                if cvp == norm_vp:
+                    return int(cam.index)
+        return dshow_index
+
     def _open_p2pro_capture(
-        self, index: int
+        self, index: int, dev_path: str = "", vid_pid: str = ""
     ) -> tuple[Optional[cv2.VideoCapture], str, Optional[np.ndarray]]:
-        """Try DirectShow with CONVERT_RGB=0 first, then fall back to MSMF."""
+        """Prefer MSMF (256x384 CONVERT_RGB=0) for raw Y16 data, falling back to DSHOW."""
         if index < 0:
             return None, "", None
-        for backend, label in ((cv2.CAP_DSHOW, "DSHOW"), (cv2.CAP_MSMF, "MSMF")):
-            cap = cv2.VideoCapture(index, backend)
+
+        msmf_idx = self._resolve_msmf_index(index, dev_path, vid_pid)
+        attempts: list[tuple[int, str, int]] = [(cv2.CAP_MSMF, "MSMF", msmf_idx)]
+        if msmf_idx != index:
+            attempts.append((cv2.CAP_MSMF, "MSMF", index))
+        attempts.append((cv2.CAP_DSHOW, "DSHOW", index))
+
+        fallback: Optional[tuple[cv2.VideoCapture, str, np.ndarray]] = None
+        for backend, label, try_idx in attempts:
+            cap = cv2.VideoCapture(try_idx, backend)
             if not cap.isOpened():
                 cap.release()
                 continue
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(ThermalParser.P2_WIDTH))
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(ThermalParser.P2_TOTAL_HEIGHT))
             cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             ok, probe = cap.read()
-            if ok and probe is not None and probe.size > 0:
+            if ok and ThermalParser.is_radiometric_raw(probe):
+                if fallback is not None:
+                    fallback[0].release()
                 return cap, label, probe
-            cap.release()
+            if ok and probe is not None and probe.size > 0 and fallback is None:
+                fallback = (cap, label, probe)
+            else:
+                cap.release()
+
+        if fallback is not None:
+            return fallback
         return None, "", None
 
     def _resolve_reconnected_index(
@@ -703,7 +751,8 @@ class ThermalThread(QThread):
                     cap = None
                 consecutive_failures = 0
                 tried_direct_open = False
-                self.status_changed.emit("Termal: Uykuda", 0.0, False)
+                self._set_conn_state(False, SLEEP_MESSAGE, idle=True)
+                self.status_changed.emit("Termal: Kapalı (Güç Tasarrufu)", 0.0, False)
                 self._cfg_event.wait(0.25)
                 self._cfg_event.clear()
                 continue
@@ -742,7 +791,9 @@ class ThermalThread(QThread):
                 probe_frame: Optional[np.ndarray] = None
                 if not tried_direct_open and dev_idx >= 0 and dev_idx != WAITING_DEVICE_INDEX:
                     tried_direct_open = True
-                    cap, backend_label, probe_frame = self._open_p2pro_capture(dev_idx)
+                    cap, backend_label, probe_frame = self._open_p2pro_capture(
+                        dev_idx, dev_path, vid_pid
+                    )
                     if cap is not None:
                         last_valid_frame_t = time.monotonic()
 
@@ -776,7 +827,9 @@ class ThermalThread(QThread):
                                 or self._device_index == DEMO_THERMAL_INDEX
                             )
                         if still_valid:
-                            cap, backend_label, probe_frame = self._open_p2pro_capture(target_idx)
+                            cap, backend_label, probe_frame = self._open_p2pro_capture(
+                                target_idx, cur_path, cur_vp
+                            )
                             if cap is not None:
                                 consecutive_failures = 0
                                 last_valid_frame_t = time.monotonic()
@@ -823,11 +876,7 @@ class ThermalThread(QThread):
                 meas = fps_count / (now - fps_t0)
                 with self._lock:
                     self._measured_fps = meas
-                is_p2 = (
-                    (raw.ndim == 3 and raw.shape[:2] == (384, 256) and raw.shape[2] == 2)
-                    or (raw.ndim == 2 and raw.shape == (1, 196608))
-                    or (raw.ndim == 2 and raw.shape == (384, 256))
-                )
+                is_p2 = ThermalParser.is_radiometric_raw(raw)
                 mode_str = "P2 Pro Y16" if is_p2 else "Standart UVC"
                 self.status_changed.emit(f"{mode_str} ({backend_label})", meas, is_p2)
                 fps_count = 0

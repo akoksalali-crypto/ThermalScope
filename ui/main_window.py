@@ -125,11 +125,10 @@ class MainWindow(QMainWindow):
             self.tray.start()
             self.tray.set_status("Uykuda" if self._sleeping else "Çalışıyor")
 
-        # Start threads (or keep sleeping if --tray-only)
+        # Start threads (or keep sleeping if --tray-only or camera disabled)
         if self._sleeping:
-            self.micro_thread.set_sleeping(True)
-            self.thermal_thread.set_sleeping(True)
             self.compositor_thread.set_sleeping(True)
+        self._apply_camera_power_states()
 
         self.micro_thread.start()
         self.thermal_thread.start()
@@ -499,6 +498,7 @@ class MainWindow(QMainWindow):
 
         # Control Panel -> MainWindow
         cp.camera_selection_changed.connect(self._on_camera_selection_changed)
+        cp.auto_power_mode_changed.connect(self._on_auto_power_mode_changed)
         cp.camera_aspect_mode_changed.connect(self._on_camera_aspect_mode_changed)
         cp.camera_transform_changed.connect(self._on_camera_transform_changed)
         cp.camera_uvc_changed.connect(self._on_camera_uvc_changed)
@@ -726,6 +726,30 @@ class MainWindow(QMainWindow):
             exclude_indices={micro_idx} if micro_idx >= 0 else set(),
         )
 
+    def _apply_camera_power_states(self) -> None:
+        if self._sleeping:
+            self.micro_thread.set_sleeping(True)
+            self.thermal_thread.set_sleeping(True)
+            return
+        if self.cfg.camera.auto_power_by_mode:
+            mode = self._state.display_mode
+            self.micro_thread.set_sleeping(mode == DisplayMode.THERMAL_ONLY)
+            self.thermal_thread.set_sleeping(mode == DisplayMode.MICROSCOPE_ONLY)
+        else:
+            self.micro_thread.set_sleeping(False)
+            self.thermal_thread.set_sleeping(False)
+
+    def _on_auto_power_mode_changed(self, enabled: bool) -> None:
+        self.cfg.camera.auto_power_by_mode = bool(enabled)
+        self._apply_camera_power_states()
+        self.cfg_mgr.save()
+        msg = (
+            "Tekli modda (F1/F2) diğer kamera otomatik kapatılacak"
+            if enabled
+            else "Her iki kamera tüm modlarda açık kalacak"
+        )
+        self.viewport.show_toast(msg)
+
     def _on_camera_aspect_mode_changed(self, mode: str) -> None:
         self.cfg.camera.microscope_aspect_mode = str(mode or "fit")
         self._sync_state_from_config()
@@ -834,6 +858,7 @@ class MainWindow(QMainWindow):
         self.cfg.display_mode = mode.value
         for m, btn in self.top_mode_btns.items():
             btn.setChecked(m == mode)
+        self._apply_camera_power_states()
         self._push_state_to_compositor()
         self.cfg_mgr.save()
 
@@ -1297,14 +1322,14 @@ class MainWindow(QMainWindow):
 
     def _on_micro_status(self, text: str, fps: float) -> None:
         self.sb_micro_lbl.setText(f"{text} | {fps:.1f} FPS")
-        if any(k in text for k in ("Boşta", "Bekleniyor", "Koptu")):
+        if any(k in text for k in ("Boşta", "Bekleniyor", "Koptu", "Kapalı")):
             self.sb_micro_lbl.setStyleSheet("color:#F59E0B; font-weight:600; padding: 0 10px;")
         else:
             self.sb_micro_lbl.setStyleSheet("padding: 0 10px;")
 
     def _on_thermal_status(self, text: str, fps: float, _rad: bool) -> None:
         self.sb_therm_lbl.setText(f"{text} | {fps:.1f} FPS")
-        if any(k in text for k in ("Boşta", "Bekleniyor", "Koptu")):
+        if any(k in text for k in ("Boşta", "Bekleniyor", "Koptu", "Kapalı")):
             self.sb_therm_lbl.setStyleSheet("color:#F59E0B; font-weight:600; padding: 0 10px;")
         else:
             self.sb_therm_lbl.setStyleSheet("padding: 0 10px;")
@@ -1521,8 +1546,7 @@ class MainWindow(QMainWindow):
         self._sleeping = True
         self.thermal_curve_panel.set_external_paused(True)
         self.compositor_thread.set_sleeping(True)
-        self.micro_thread.set_sleeping(True)
-        self.thermal_thread.set_sleeping(True)
+        self._apply_camera_power_states()
         if self.tray:
             self.tray.set_status("Uykuda (Kameralar Kapalı)")
         self.hide()
@@ -1531,8 +1555,7 @@ class MainWindow(QMainWindow):
         """Restore window to foreground and wake camera & compositor threads."""
         self._sleeping = False
         self.thermal_curve_panel.set_external_paused(self._frozen)
-        self.micro_thread.set_sleeping(False)
-        self.thermal_thread.set_sleeping(False)
+        self._apply_camera_power_states()
         self.compositor_thread.set_sleeping(False)
         if self.tray:
             self.tray.set_status("Çalışıyor")

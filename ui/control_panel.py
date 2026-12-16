@@ -39,6 +39,7 @@ class ControlPanel(QFrame):
     """Tabbed right-hand side control panel synchronized with AppConfig."""
 
     camera_selection_changed = Signal(int, int, int, int, int)  # micro_idx, w, h, fps, thermal_idx
+    auto_power_mode_changed = Signal(bool)
     camera_aspect_mode_changed = Signal(str)  # "fit", "fill", "stretch"
     camera_transform_changed = Signal(bool, bool, int, bool, bool, int)  # mh, mv, mrot, th, tv, trot
     camera_uvc_changed = Signal(dict)
@@ -255,6 +256,10 @@ class ControlPanel(QFrame):
         thermal_flip_row.addWidget(self.thermal_rot_combo)
 
         self.refresh_cams_btn = QPushButton("Kameraları Yenile")
+        self.auto_power_chk = QCheckBox("Tekli modda (F1/F2) diğer kamerayı kapat")
+        self.auto_power_chk.setToolTip(
+            "F1 (4K) modunda termali, F2 (Termal) modunda 4K kamerayı otomatik kapatır"
+        )
         self.kiosk_mode_chk = QCheckBox("Açılışta Kiosk Modu (Tam Ekran Cihaz)")
 
         form.addRow("4K Mikroskop:", self.micro_combo)
@@ -263,6 +268,7 @@ class ControlPanel(QFrame):
         form.addRow("Mikroskop Yön:", micro_flip_row)
         form.addRow("Termal P2 Pro:", self.thermal_combo)
         form.addRow("Termal Yön:", thermal_flip_row)
+        form.addRow(self.auto_power_chk)
         form.addRow(self.refresh_cams_btn)
         form.addRow(self.kiosk_mode_chk)
         lay.addWidget(gb_hw)
@@ -386,6 +392,9 @@ class ControlPanel(QFrame):
         self.uvc_preset_bga_btn.clicked.connect(lambda: self.apply_uvc_preset("BGA Yakın"))
         self.driver_settings_btn.clicked.connect(self.camera_driver_settings_requested)
         self.uvc_reset_btn.clicked.connect(self.camera_uvc_reset_requested)
+        self.auto_power_chk.toggled.connect(
+            lambda checked: not self._block_signals and self.auto_power_mode_changed.emit(checked)
+        )
         self.refresh_cams_btn.clicked.connect(self.refresh_cameras_requested)
         self.kiosk_mode_chk.toggled.connect(
             lambda checked: not self._block_signals and self.kiosk_mode_pref_changed.emit(checked)
@@ -997,6 +1006,7 @@ class ControlPanel(QFrame):
         self._block_signals = True
         try:
             self.kiosk_mode_chk.setChecked(bool(cfg.kiosk_mode))
+            self.auto_power_chk.setChecked(bool(cfg.camera.auto_power_by_mode))
             ar_idx = self.aspect_mode_combo.findData(str(cfg.camera.microscope_aspect_mode or "fit"))
             if ar_idx >= 0:
                 self.aspect_mode_combo.setCurrentIndex(ar_idx)
