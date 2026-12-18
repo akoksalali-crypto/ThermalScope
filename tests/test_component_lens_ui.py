@@ -84,33 +84,23 @@ def test_main_window_component_lens_kiosk_restore_and_shortcuts(tmp_path: Path, 
         assert win.component_lens_panel.ai_settings_btn.text() == "AI & API Ayarları"
         assert win.component_lens_panel.learn_btn.isEnabled() is True
 
-        # ControlPanel AI tab updates ComponentLensConfig and live VisionClient without restarting
+        # ControlPanel AI tab defaults to Gemini and updates ComponentLensConfig without restarting
         cp = win.control_panel
-        cp.ai_base_url_edit.setText("http://127.0.0.1:28894")
-        cp.ai_provider_combo.setEditText("openai")
-        cp.ai_model_combo.setEditText("gpt-4o")
-        cp.ai_api_key_edit.setText("my-pass")
+        assert cp.ai_base_url_edit.text().startswith("https://generativelanguage.googleapis.com")
+        assert cp.ai_model_combo.currentText() == "gemini-2.5-flash-lite"
+
+        cp.ai_base_url_edit.setText("https://generativelanguage.googleapis.com/v1beta/openai")
+        cp.ai_model_combo.setEditText("gemini-3.5-flash-lite")
+        cp.ai_api_key_edit.setText("my-gem-key")
         cp.ai_save_btn.click()
         app.processEvents()
-        assert win.cfg.component_lens.vision_base_url == "http://127.0.0.1:28894"
-        assert win.component_service.vision_client.base_url == "http://127.0.0.1:28894"
-        assert win.component_service.vision_client.api_key == "my-pass"
+        assert win.cfg.component_lens.vision_backend == "openai_compat"
+        assert win.cfg.component_lens.vision_base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+        assert win.component_service.vision_client.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+        assert win.component_service.vision_client.api_key == "my-gem-key"
         reloaded = ConfigManager(path=tmp_path / "cfg.json").load()
-        assert reloaded.component_lens.vision_base_url == "http://127.0.0.1:28894"
-        assert reloaded.component_lens.vision_model == "gpt-4o"
-
-        # One-click AI presets in ControlPanel
-        cp.ai_preset_btns["Gemini API"].click()
-        assert cp.ai_base_url_edit.text().startswith("https://generativelanguage.googleapis.com")
-        assert cp.ai_model_combo.currentText() == "gemini-2.5-flash"
-
-        cp.ai_preset_btns["Ollama"].click()
-        assert cp.ai_base_url_edit.text() == "http://127.0.0.1:11434/v1"
-        assert cp.ai_model_combo.currentText() == "qwen2.5vl:3b"
-
-        cp.ai_preset_btns["OpenCode"].click()
-        assert cp.ai_base_url_edit.text() == "http://127.0.0.1:28894"
-        assert cp.ai_model_combo.currentText() == "deepseek-v4.1-flash-free"
+        assert reloaded.component_lens.vision_backend == "openai_compat"
+        assert reloaded.component_lens.vision_model == "gemini-3.5-flash-lite"
 
         # Enter ComponentLens mode
         win.set_component_lens_mode(True)
@@ -161,21 +151,18 @@ def test_component_lens_settings_dialog_updates_config(monkeypatch):
     _get_app()
     cfg = ComponentLensConfig()
     dlg = ComponentLensSettingsDialog(cfg)
-    dlg.preset_btns["Ollama"].click()
-    assert dlg.base_url_edit.text() == "http://127.0.0.1:11434/v1"
-    assert dlg.model_combo.currentText() == "qwen2.5vl:3b"
+    assert dlg.base_url_edit.text().startswith("https://generativelanguage.googleapis.com")
+    assert dlg.model_combo.currentText() == "gemini-2.5-flash-lite"
 
-    dlg.preset_btns["OpenCode"].click()
-    dlg.base_url_edit.setText("http://127.0.0.1:4099")
-    dlg.provider_combo.setEditText("anthropic")
-    dlg.model_combo.setEditText("claude-sonnet-4")
+    dlg.model_combo.setEditText("gemini-3.5-flash-lite")
+    dlg.api_key_edit.setText("gem-key-123")
     dlg.api_port_spin.setValue(8788)
     dlg._on_save()
     updated = dlg.updated_config()
-    assert updated.vision_backend == "opencode"
-    assert updated.vision_base_url == "http://127.0.0.1:4099"
-    assert updated.vision_provider_id == "anthropic"
-    assert updated.vision_model == "claude-sonnet-4"
+    assert updated.vision_backend == "openai_compat"
+    assert updated.vision_base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+    assert updated.vision_model == "gemini-3.5-flash-lite"
+    assert updated.vision_api_key == "gem-key-123"
     assert updated.api_port == 8788
     dlg.close()
 
@@ -336,3 +323,108 @@ def test_component_learn_dialog_studio_features(tmp_path: Path, monkeypatch):
         assert dlg.category_combo.currentText() == "Custom LDO Category"
     finally:
         dlg.close()
+
+
+def test_persistent_component_panel_pinout_rotation_and_history(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = _get_app()
+    cfg_mgr = ConfigManager(path=tmp_path / "cfg_persist.json")
+    cfg_mgr.config.kiosk_mode = False
+    cfg_mgr.config.display_mode = "OVERLAY"
+    cfg_mgr.config.component_lens.api_port = 0
+    assert cfg_mgr.config.component_lens.keep_panel_open_after_exit is True
+    cfg_mgr.save()
+
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        demo_mode=True,
+        enable_tray=False,
+        kiosk_mode=False,
+    )
+    try:
+        clp = win.component_lens_panel
+        win.set_component_lens_mode(True)
+        assert win._component_lens_active is True
+        assert clp.scan_actions_bar.isHidden() is False
+        assert clp.view_mode_bar.isHidden() is True
+
+        res1 = ComponentAnalysisResult(
+            timestamp="2026-12-18T21:00:00",
+            mode="AUTO",
+            source="SQLITE",
+            detected_code="J3Y",
+            confidence=0.95,
+            matches=[
+                {
+                    "marking_code": "J3Y",
+                    "part_number": "S8050",
+                    "category": "NPN Transistor",
+                    "package": "SOT-23",
+                    "pinout_text": "1:Base, 2:Emitter, 3:Collector",
+                }
+            ],
+        )
+        res2 = ComponentAnalysisResult(
+            timestamp="2026-12-18T21:01:00",
+            mode="AUTO",
+            source="SQLITE",
+            detected_code="AMS1117",
+            confidence=0.96,
+            matches=[
+                {
+                    "marking_code": "AMS1117",
+                    "part_number": "AMS1117-3.3",
+                    "category": "LDO Regulator",
+                    "package": "SOT-223",
+                    "pinout_text": "1:GND, 2:VOUT, 3:VIN, 4:VOUT",
+                }
+            ],
+        )
+        clp.display_result(res1)
+        clp.display_result(res2)
+
+        assert clp.history_combo.count() == 2
+        assert clp.part_val_lbl.text() == "AMS1117-3.3"
+        clp.history_combo.setCurrentIndex(1)
+        app.processEvents()
+        assert clp.part_val_lbl.text() == "S8050"
+
+        # Pinout rotation cycles 0 -> 90 -> 180
+        assert clp.pinout_widget.rotation_deg() == 0
+        clp.pinout_rot_btn.click()
+        assert clp.pinout_widget.rotation_deg() == 90
+        clp.pinout_rot_btn.click()
+        assert clp.pinout_widget.rotation_deg() == 180
+
+        # Switching directly to 4K screen (MICROSCOPE_ONLY) exits scan mode but keeps panel open
+        win.set_display_mode(DisplayMode.MICROSCOPE_ONLY)
+        assert win._component_lens_active is False
+        assert win.viewport._component_lens_active is False
+        assert clp.isHidden() is False
+        assert clp.scan_actions_bar.isHidden() is True
+        assert clp.view_mode_bar.isHidden() is False
+        assert clp.part_val_lbl.text() == "S8050"
+
+        # Tab switching preserves current component data
+        win.right_tab_control_btn.click()
+        app.processEvents()
+        assert win.control_panel.isHidden() is False
+        assert clp.isHidden() is True
+
+        win.right_tab_component_btn.click()
+        app.processEvents()
+        assert clp.isHidden() is False
+        assert clp.part_val_lbl.text() == "S8050"
+
+        # Re-entering scan mode and pressing Escape keeps panel open while a result exists
+        win.set_component_lens_mode(True)
+        assert clp.scan_actions_bar.isHidden() is False
+        win._handle_escape_shortcut()
+        assert win._component_lens_active is False
+        assert win.viewport._component_lens_active is False
+        assert clp.isHidden() is False
+        assert clp.view_mode_bar.isHidden() is False
+    finally:
+        win._force_quit = True
+        win.close()
+        app.processEvents()

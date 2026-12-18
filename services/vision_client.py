@@ -6,6 +6,7 @@ import base64
 from dataclasses import asdict, dataclass, field
 import json
 import re
+import socket
 from typing import Any, Optional
 import urllib.error
 import urllib.request
@@ -14,38 +15,21 @@ import cv2
 import numpy as np
 
 
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+)
+
 AI_VISION_PRESETS: dict[str, dict[str, str]] = {
-    "OpenCode": {
-        "backend": "opencode",
-        "base_url": "http://127.0.0.1:28894",
-        "provider_id": "opencode",
-        "model": "deepseek-v4.1-flash-free",
-        "username": "opencode",
-        "hint": "OpenCode seçildi — şifreyi girip Kaydet'e basın.",
-    },
     "Gemini API": {
         "backend": "openai_compat",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "base_url": GEMINI_BASE_URL,
         "provider_id": "",
-        "model": "gemini-2.5-flash",
-        "username": "opencode",
-        "hint": "Gemini API seçildi — Google AI Studio anahtarınızı Şifre/Key alanına girin.",
-    },
-    "Ollama": {
-        "backend": "openai_compat",
-        "base_url": "http://127.0.0.1:11434/v1",
-        "provider_id": "",
-        "model": "qwen2.5vl:3b",
-        "username": "opencode",
-        "hint": "Ollama (Offline) seçildi — kurulum: 'ollama pull qwen2.5vl:3b'.",
-    },
-    "LM Studio": {
-        "backend": "openai_compat",
-        "base_url": "http://127.0.0.1:1234/v1",
-        "provider_id": "",
-        "model": "",
-        "username": "opencode",
-        "hint": "LM Studio (Offline) seçildi — yerel sunucuyu :1234 portunda başlatın.",
+        "model": "gemini-2.5-flash-lite",
+        "username": "",
+        "hint": "Gemini API — Google AI Studio anahtarınızı API Key alanına girin.",
     },
 }
 
@@ -73,7 +57,7 @@ class VisionResult:
         return asdict(self)
 
 
-def _encode_roi_jpeg_b64(roi_bgr: np.ndarray, max_dim: int = 768, quality: int = 90) -> str:
+def _encode_roi_jpeg_b64(roi_bgr: np.ndarray, max_dim: int = 640, quality: int = 82) -> str:
     h, w = roi_bgr.shape[:2]
     img = roi_bgr
     if max(h, w) > max_dim:
@@ -91,6 +75,8 @@ def _encode_roi_jpeg_b64(roi_bgr: np.ndarray, max_dim: int = 768, quality: int =
 
 def _extract_json_object(text: str) -> dict[str, Any]:
     cleaned = str(text or "").strip()
+    if not cleaned:
+        raise ValueError("Model boş yanıt döndürdü.")
     fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, flags=re.IGNORECASE)
     if fence:
         cleaned = fence.group(1).strip()
@@ -102,6 +88,31 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError("Vision yanıtı JSON nesnesi değil.")
     return parsed
+
+
+def _extract_openai_content(resp_json: dict[str, Any]) -> tuple[str, str]:
+    choices = resp_json.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return "", ""
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    finish_reason = str(first.get("finish_reason") or "").strip()
+    msg = first.get("message")
+    if not isinstance(msg, dict):
+        return "", finish_reason
+    raw_content = msg.get("content")
+    if isinstance(raw_content, str):
+        return raw_content, finish_reason
+    if isinstance(raw_content, list):
+        chunks = []
+        for part in raw_content:
+            if isinstance(part, dict):
+                txt = part.get("text")
+                if isinstance(txt, str) and txt:
+                    chunks.append(txt)
+            elif isinstance(part, str) and part:
+                chunks.append(part)
+        return "\n".join(chunks), finish_reason
+    return "", finish_reason
 
 
 def _extract_opencode_text(resp_json: dict[str, Any]) -> str:
@@ -141,26 +152,33 @@ class VisionClient:
 
     def __init__(
         self,
-        backend: str = "opencode",
-        base_url: str = "http://127.0.0.1:4096",
+        backend: str = "openai_compat",
+        base_url: str = GEMINI_BASE_URL,
         provider_id: str = "",
-        model: str = "",
-        username: str = "opencode",
+        model: str = "gemini-2.5-flash-lite",
+        username: str = "",
         api_key: str = "",
-        timeout_sec: float = 45.0,
+        timeout_sec: float = 90.0,
         proxy_url: Optional[str] = None,
     ) -> None:
         if proxy_url is not None:
             backend = "openai_compat"
             base_url = proxy_url
-        self.backend = str(backend or "opencode").strip().lower()
+        self.backend = str(backend or "openai_compat").strip().lower()
         self.base_url = str(base_url or "").strip().rstrip("/")
         self.provider_id = str(provider_id or "").strip()
         self.model = str(model or "").strip()
-        self.username = str(username or "opencode").strip() or "opencode"
+        self.username = str(username or "").strip()
         self.api_key = str(api_key or "").strip()
-        self.timeout_sec = max(3.0, float(timeout_sec or 45.0))
+        self.timeout_sec = max(3.0, float(timeout_sec or 90.0))
         self._prefer_api_prefix = False
+
+    @staticmethod
+    def _gemini_reasoning_effort(model_name: str) -> str:
+        low = str(model_name or "").strip().lower()
+        if "2.5" in low:
+            return "none"
+        return "low"
 
     def _build_headers(self, include_json: bool = True) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -240,9 +258,10 @@ class VisionClient:
         url = self.base_url
         if not url:
             return ""
-        if url.endswith("/chat/completions") or url.endswith("/completions"):
+        low = url.lower()
+        if low.endswith("/chat/completions") or low.endswith("/completions"):
             return url
-        if url.endswith("/v1"):
+        if low.endswith("/v1") or low.endswith("/openai") or "/v1beta/openai" in low:
             return f"{url}/chat/completions"
         return f"{url}/v1/chat/completions"
 
@@ -250,9 +269,10 @@ class VisionClient:
         url = self.base_url
         if not url:
             return ""
-        if url.endswith("/chat/completions"):
+        low = url.lower()
+        if low.endswith("/chat/completions"):
             return url[: -len("/chat/completions")] + "/models"
-        if url.endswith("/v1"):
+        if low.endswith("/v1") or low.endswith("/openai") or "/v1beta/openai" in low:
             return f"{url}/models"
         return f"{url}/v1/models"
 
@@ -375,12 +395,25 @@ class VisionClient:
         m_url = self._openai_models_url()
         try:
             _, data, _ = self._request_json("GET", m_url, timeout=timeout_sec)
+            is_gemini = "generativelanguage.googleapis.com" in self.base_url.lower()
             models = []
             if isinstance(data, dict) and isinstance(data.get("data"), list):
-                models = [str(m.get("id", "")).strip() for m in data["data"] if isinstance(m, dict) and m.get("id")]
+                for m in data["data"]:
+                    if isinstance(m, dict) and m.get("id"):
+                        mid = str(m.get("id", "")).strip()
+                        if is_gemini and mid.startswith("models/"):
+                            mid = mid[len("models/") :]
+                        if mid:
+                            models.append(mid)
+            if is_gemini and models:
+                models = [
+                    m for m in models
+                    if "embedding" not in m.lower() and "aqa" not in m.lower()
+                ]
+                models.sort(key=lambda m: (0 if "gemini" in m.lower() else 1, m))
             return {
                 "ok": True,
-                "message": f"OpenAI uyumlu API bağlantısı başarılı ({len(models)} model)",
+                "message": f"Gemini API bağlantısı başarılı ({len(models)} model)" if is_gemini else f"OpenAI uyumlu API bağlantısı başarılı ({len(models)} model)",
                 "providers": [],
                 "models": models,
             }
@@ -420,10 +453,15 @@ class VisionClient:
             user_text += f"\nContext from local measurements: {context_hint}"
         return user_text
 
-    def _dispatch_analysis(self, b64_jpeg: Optional[str], user_text: str) -> VisionResult:
+    def _dispatch_analysis(
+        self,
+        b64_jpeg: Optional[str],
+        user_text: str,
+        timeout: Optional[float] = None,
+    ) -> VisionResult:
         if self.backend == "opencode":
             return self._analyze_via_opencode(b64_jpeg, user_text)
-        return self._analyze_via_openai_compat(b64_jpeg, user_text)
+        return self._analyze_via_openai_compat(b64_jpeg, user_text, timeout=timeout)
 
     def analyze_component_image(
         self,
@@ -455,7 +493,11 @@ class VisionClient:
             err_low = res.error.lower()
             if "bağlanılamadı" not in err_low and "bağlantısı kurulamadı" not in err_low:
                 text_only_prompt = self._build_user_prompt(v_code, has_image=False, context_hint=context_hint)
-                retry_res = self._dispatch_analysis(None, text_only_prompt)
+                retry_res = self._dispatch_analysis(
+                    None,
+                    text_only_prompt,
+                    timeout=min(30.0, self.timeout_sec),
+                )
                 if retry_res.ok:
                     return retry_res
         return res
@@ -555,8 +597,14 @@ class VisionClient:
                 except Exception:
                     pass
 
-    def _analyze_via_openai_compat(self, b64_jpeg: Optional[str], user_text: str) -> VisionResult:
+    def _analyze_via_openai_compat(
+        self,
+        b64_jpeg: Optional[str],
+        user_text: str,
+        timeout: Optional[float] = None,
+    ) -> VisionResult:
         chat_url = self._openai_chat_url()
+        eff_timeout = float(timeout or self.timeout_sec)
         user_content: Any = (
             [
                 {"type": "text", "text": user_text},
@@ -568,28 +616,64 @@ class VisionClient:
             if b64_jpeg
             else user_text
         )
-        payload = {
-            "model": self.model or "gpt-4o-mini",
+        is_gemini = "generativelanguage.googleapis.com" in self.base_url.lower()
+        model_name = (self.model or "gpt-4o-mini").strip()
+        if is_gemini and model_name.startswith("models/"):
+            model_name = model_name[len("models/") :]
+        payload: dict[str, Any] = {
+            "model": model_name,
             "temperature": 0.1,
-            "max_tokens": 500,
+            "max_tokens": 2048,
             "messages": [
                 {"role": "system", "content": self.SYSTEM_PROMPT},
                 {"role": "user", "content": user_content},
             ],
         }
+        if is_gemini:
+            payload["response_format"] = {"type": "json_object"}
+            payload["reasoning_effort"] = self._gemini_reasoning_effort(model_name)
 
+        timeout_msg = (
+            f"Gemini API yanıtı zaman aşımına uğradı ({eff_timeout:.0f} sn). "
+            "Zaman aşımını artırın veya daha hızlı bir model (ör. gemini-2.5-flash-lite) seçin."
+        )
         try:
-            _, resp_json, raw_body = self._request_json("POST", chat_url, payload=payload)
-            content = (
-                resp_json.get("choices", [{}])[0]
-                .get("message", {})
-                .get("content", "")
+            try:
+                _, resp_json, raw_body = self._request_json(
+                    "POST", chat_url, payload=payload, timeout=eff_timeout
+                )
+            except urllib.error.HTTPError as exc:
+                if exc.code == 400 and ("response_format" in payload or "reasoning_effort" in payload):
+                    payload_fallback = {
+                        k: v for k, v in payload.items() if k not in ("response_format", "reasoning_effort")
+                    }
+                    _, resp_json, raw_body = self._request_json(
+                        "POST", chat_url, payload=payload_fallback, timeout=eff_timeout
+                    )
+                else:
+                    raise
+            content, finish_reason = _extract_openai_content(
+                resp_json if isinstance(resp_json, dict) else {}
             )
+            if not str(content or "").strip():
+                if finish_reason == "length":
+                    msg = "Model yanıtı max_tokens sınırı nedeniyle boş kaldı (finish_reason=length)."
+                else:
+                    msg = "Model yanıtında metin içeriği bulunamadı."
+                return VisionResult(
+                    ok=False,
+                    error=msg,
+                    raw_response=raw_body[:400],
+                )
             return self._parse_vision_json(content, raw_body)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:240]
             return VisionResult(ok=False, error=f"Vision API HTTP {exc.code}: {detail}")
+        except (socket.timeout, TimeoutError):
+            return VisionResult(ok=False, error=timeout_msg)
         except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+                return VisionResult(ok=False, error=timeout_msg)
             return VisionResult(
                 ok=False,
                 error=f"Vision API bağlantısı kurulamadı ({chat_url}): {exc.reason}",

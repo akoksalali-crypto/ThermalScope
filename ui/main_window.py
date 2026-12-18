@@ -206,6 +206,7 @@ class MainWindow(QMainWindow):
 
         # ComponentLens state & decoupled services
         self._component_lens_active = False
+        self._right_panel_tab: str = "control"
         self._component_rot_deg = 0
         self._component_report_notes: list[str] = []
         self._last_component_roi_bgr: Optional[np.ndarray] = None
@@ -498,8 +499,27 @@ class MainWindow(QMainWindow):
 
         self.control_panel = ControlPanel()
         self.component_lens_panel = ComponentLensPanel()
-        self.component_lens_panel.setVisible(False)
         self.kiosk_edge_toggle_btn: Optional[QPushButton] = None
+
+        self.right_tab_bar = QWidget()
+        self.right_tab_bar.setFixedWidth(372)
+        rt_lay = QHBoxLayout(self.right_tab_bar)
+        rt_lay.setContentsMargins(0, 0, 0, 0)
+        rt_lay.setSpacing(4)
+        self.right_tab_control_btn = QPushButton("Ayarlar")
+        self.right_tab_control_btn.setCheckable(True)
+        self.right_tab_control_btn.setFixedHeight(26)
+        self.right_tab_control_btn.clicked.connect(
+            lambda: self._set_right_panel_tab("control", show_dock=True)
+        )
+        self.right_tab_component_btn = QPushButton("Komponent")
+        self.right_tab_component_btn.setCheckable(True)
+        self.right_tab_component_btn.setFixedHeight(26)
+        self.right_tab_component_btn.clicked.connect(
+            lambda: self._set_right_panel_tab("component", show_dock=True)
+        )
+        rt_lay.addWidget(self.right_tab_control_btn, 1)
+        rt_lay.addWidget(self.right_tab_component_btn, 1)
 
         left_vbox = QVBoxLayout()
         left_vbox.setContentsMargins(0, 0, 0, 0)
@@ -521,12 +541,20 @@ class MainWindow(QMainWindow):
             )
             body_hbox.addWidget(self.kiosk_edge_toggle_btn, 0)
 
-        body_hbox.addWidget(self.control_panel, 0)
-        body_hbox.addWidget(self.component_lens_panel, 0)
+        right_vbox = QVBoxLayout()
+        right_vbox.setContentsMargins(0, 0, 0, 0)
+        right_vbox.setSpacing(4)
+        right_vbox.addWidget(self.right_tab_bar, 0)
+        right_vbox.addWidget(self.control_panel, 1)
+        right_vbox.addWidget(self.component_lens_panel, 1)
+        body_hbox.addLayout(right_vbox, 0)
         main_vbox.addLayout(body_hbox, 1)
 
+        self._set_right_panel_tab("control", show_dock=not self._kiosk_mode)
         if self._kiosk_mode:
+            self.right_tab_bar.setVisible(False)
             self.control_panel.setVisible(False)
+            self.component_lens_panel.setVisible(False)
             self.toggle_panel_btn.setChecked(True)
             self.toggle_panel_btn.setText("Panel")
 
@@ -721,7 +749,8 @@ class MainWindow(QMainWindow):
         clp.match_combo.currentIndexChanged.connect(lambda _idx: self._query_elektro_for_current())
         clp.uvc_ocr_preset_toggled.connect(self._toggle_component_ocr_uvc)
         clp.settings_requested.connect(self.open_component_lens_settings)
-        clp.close_requested.connect(lambda: self.set_component_lens_mode(False))
+        clp.rescan_mode_requested.connect(lambda: self.set_component_lens_mode(True))
+        clp.close_requested.connect(self._on_component_panel_close_requested)
 
     def _refresh_cameras(self, initial: bool = False) -> None:
         include_demo = not self._kiosk_mode or self._demo_forced
@@ -1035,6 +1064,8 @@ class MainWindow(QMainWindow):
         self.thermal_thread.set_demo_fault(active)
 
     def set_display_mode(self, mode: DisplayMode) -> None:
+        if self._component_lens_active:
+            self.set_component_lens_mode(False, restore_display_mode=False)
         self._state.display_mode = mode
         self.cfg.display_mode = mode.value
         for m, btn in self.top_mode_btns.items():
@@ -1074,13 +1105,42 @@ class MainWindow(QMainWindow):
         else:
             self.showFullScreen()
 
-    def _toggle_side_panel(self, hidden: bool) -> None:
+    def _set_right_panel_tab(self, tab: str, *, show_dock: bool = False) -> None:
+        clean = "component" if tab == "component" else "control"
+        self._right_panel_tab = clean
+        dock_visible = show_dock or (not self.right_tab_bar.isHidden())
+        self.right_tab_bar.setVisible(dock_visible)
+        self.control_panel.setVisible(dock_visible and clean == "control")
+        self.component_lens_panel.setVisible(dock_visible and clean == "component")
+
+        for btn, is_active in (
+            (self.right_tab_control_btn, clean == "control"),
+            (self.right_tab_component_btn, clean == "component"),
+        ):
+            btn.blockSignals(True)
+            btn.setChecked(is_active)
+            btn.setObjectName("CyanBtn" if is_active else "")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            btn.blockSignals(False)
+
+        if show_dock:
+            self.toggle_panel_btn.blockSignals(True)
+            self.toggle_panel_btn.setChecked(False)
+            self.toggle_panel_btn.blockSignals(False)
+            if self.kiosk_edge_toggle_btn is not None:
+                self.kiosk_edge_toggle_btn.setText("▶\nG\nİ\nZ\nL\nE")
+
+    def _on_component_panel_close_requested(self) -> None:
         if self._component_lens_active:
-            self.component_lens_panel.setVisible(not hidden)
-            self.control_panel.setVisible(False)
+            self.set_component_lens_mode(False)
         else:
-            self.control_panel.setVisible(not hidden)
-            self.component_lens_panel.setVisible(False)
+            self._set_right_panel_tab("control", show_dock=True)
+
+    def _toggle_side_panel(self, hidden: bool) -> None:
+        self.right_tab_bar.setVisible(not hidden)
+        self.control_panel.setVisible((not hidden) and self._right_panel_tab == "control")
+        self.component_lens_panel.setVisible((not hidden) and self._right_panel_tab == "component")
         self.toggle_panel_btn.setText("Panel" if hidden else "Panel")
         if self.kiosk_edge_toggle_btn is not None:
             self.kiosk_edge_toggle_btn.setText(
@@ -1842,7 +1902,7 @@ class MainWindow(QMainWindow):
     def toggle_component_lens_mode(self) -> None:
         self.set_component_lens_mode(not self._component_lens_active)
 
-    def set_component_lens_mode(self, active: bool) -> None:
+    def set_component_lens_mode(self, active: bool, *, restore_display_mode: bool = True) -> None:
         flag = bool(active)
         if flag == self._component_lens_active:
             return
@@ -1853,7 +1913,10 @@ class MainWindow(QMainWindow):
 
         if flag:
             self._prev_display_mode = self._state.display_mode
-            self._prev_panel_visible = not self.control_panel.isHidden()
+            self._prev_panel_visible = (
+                (not self.control_panel.isHidden())
+                or (not self.component_lens_panel.isHidden())
+            )
             self._prev_frozen = self._frozen
             self._component_rot_deg = 0
             self.viewport.set_component_rotation_deg(0)
@@ -1870,11 +1933,8 @@ class MainWindow(QMainWindow):
             self._apply_camera_power_states()
             self._push_state_to_compositor()
 
-            self.control_panel.setVisible(False)
-            self.component_lens_panel.setVisible(True)
-            self.toggle_panel_btn.blockSignals(True)
-            self.toggle_panel_btn.setChecked(False)
-            self.toggle_panel_btn.blockSignals(False)
+            self.component_lens_panel.set_scan_mode(True)
+            self._set_right_panel_tab("component", show_dock=True)
             if self.cfg.component_lens.auto_uvc_ocr_preset:
                 self.component_lens_panel.ocr_light_btn.setChecked(True)
             self.viewport.show_toast("ComponentLens Aktif — Space: Tara | R: 90° | Esc: Çık")
@@ -1882,19 +1942,38 @@ class MainWindow(QMainWindow):
             if self._ocr_uvc_active:
                 self.component_lens_panel.ocr_light_btn.setChecked(False)
             self.viewport.set_component_lens_active(False)
-            self.component_lens_panel.setVisible(False)
 
             if self._frozen and not self._prev_frozen:
                 self.freeze_btn.setChecked(False)
-            if self._prev_display_mode is not None:
+            if restore_display_mode and self._prev_display_mode is not None:
                 self.set_display_mode(self._prev_display_mode)
-            restore_vis = self._prev_panel_visible if self._prev_panel_visible is not None else (not self._kiosk_mode)
-            self.control_panel.setVisible(restore_vis)
-            self.toggle_panel_btn.blockSignals(True)
-            self.toggle_panel_btn.setChecked(not restore_vis)
-            self.toggle_panel_btn.blockSignals(False)
+
+            self.component_lens_panel.set_scan_mode(False)
+            keep_open = bool(self.cfg.component_lens.keep_panel_open_after_exit) and (
+                self.component_lens_panel.has_result() or not restore_display_mode
+            )
+            if keep_open:
+                self._set_right_panel_tab("component", show_dock=True)
+                self.viewport.show_toast("Tarama kapatıldı — Komponent paneli sağda açık")
+            else:
+                restore_vis = (
+                    self._prev_panel_visible
+                    if self._prev_panel_visible is not None
+                    else (not self._kiosk_mode)
+                )
+                self._set_right_panel_tab("control", show_dock=restore_vis)
+                self.right_tab_bar.setVisible(restore_vis)
+                self.control_panel.setVisible(restore_vis)
+                self.component_lens_panel.setVisible(False)
+                self.toggle_panel_btn.blockSignals(True)
+                self.toggle_panel_btn.setChecked(not restore_vis)
+                self.toggle_panel_btn.blockSignals(False)
+                if self.kiosk_edge_toggle_btn is not None:
+                    self.kiosk_edge_toggle_btn.setText(
+                        "◀\nA\nY\nA\nR" if not restore_vis else "▶\nG\nİ\nZ\nL\nE"
+                    )
+                self.viewport.show_toast("ComponentLens modundan çıkıldı")
             self._apply_camera_power_states()
-            self.viewport.show_toast("ComponentLens modundan çıkıldı")
 
     def _handle_space_shortcut(self) -> None:
         if self._component_lens_active:
@@ -2294,7 +2373,7 @@ class MainWindow(QMainWindow):
                 base_url=legacy_proxy,
                 model=str(getattr(cl_cfg, "vision_model", "") or ""),
                 api_key=str(getattr(cl_cfg, "vision_api_key", "") or ""),
-                timeout_sec=float(getattr(cl_cfg, "vision_timeout_sec", 45.0) or 45.0),
+                timeout_sec=float(getattr(cl_cfg, "vision_timeout_sec", 90.0) or 90.0),
             )
         return VisionClient(
             backend=backend,
@@ -2303,7 +2382,7 @@ class MainWindow(QMainWindow):
             model=str(getattr(cl_cfg, "vision_model", "") or ""),
             username=str(getattr(cl_cfg, "vision_username", "opencode") or "opencode"),
             api_key=str(getattr(cl_cfg, "vision_api_key", "") or ""),
-            timeout_sec=float(getattr(cl_cfg, "vision_timeout_sec", 45.0) or 45.0),
+            timeout_sec=float(getattr(cl_cfg, "vision_timeout_sec", 90.0) or 90.0),
         )
 
     def _apply_component_lens_config(self, new_cfg: ComponentLensConfig) -> None:

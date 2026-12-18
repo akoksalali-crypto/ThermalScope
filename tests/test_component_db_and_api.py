@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import threading
+import time
 import urllib.request
 
 import cv2
@@ -577,6 +578,209 @@ def test_vision_client_fresh_opencode_405_falls_back_to_api_prefix():
         assert res.ok is True
         assert res.part_number == "S8050"
         assert client._prefer_api_prefix is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_vision_client_gemini_openai_compat_urls_and_parsing():
+    gem = VisionClient(
+        backend="openai_compat",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        model="gemini-2.5-flash-lite",
+        api_key="test-key",
+    )
+    assert (
+        gem._openai_chat_url()
+        == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    )
+    assert (
+        gem._openai_models_url()
+        == "https://generativelanguage.googleapis.com/v1beta/openai/models"
+    )
+
+    state: dict[str, object] = {"mode": "list_parts", "last_payload": None, "paths": []}
+
+    class _FakeOpenAICompatHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _send(self, code: int, body: dict):
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            state["paths"].append(("GET", self.path))
+            self._send(
+                200,
+                {
+                    "data": [
+                        {"id": "models/gemini-2.5-flash-lite"},
+                        {"id": "models/gemini-2.5-flash"},
+                    ]
+                },
+            )
+
+        def do_POST(self):
+            state["paths"].append(("POST", self.path))
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            state["last_payload"] = body
+            if state["mode"] == "empty_length":
+                self._send(
+                    200,
+                    {
+                        "choices": [
+                            {
+                                "finish_reason": "length",
+                                "message": {"role": "assistant", "content": None},
+                            }
+                        ]
+                    },
+                )
+            else:
+                reply = {
+                    "marking_code": "J3Y",
+                    "part_number": "S8050",
+                    "category": "NPN Transistor",
+                    "package": "SOT-23",
+                    "pinout_text": "1:Base, 2:Emitter, 3:Collector",
+                    "specs": {"vceo_v": 25},
+                    "equivalents": "SS8050",
+                    "notes": "list parts ok",
+                    "confidence": 0.92,
+                }
+                self._send(
+                    200,
+                    {
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [
+                                        {"type": "text", "text": json.dumps(reply)}
+                                    ],
+                                },
+                            }
+                        ]
+                    },
+                )
+
+    srv = HTTPServer(("127.0.0.1", 0), _FakeOpenAICompatHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        client = VisionClient(
+            backend="openai_compat",
+            base_url=f"http://127.0.0.1:{port}/v1beta/openai",
+            model="gemini-3.5-flash-lite",
+            api_key="test-key",
+        )
+        assert client._openai_chat_url().endswith("/v1beta/openai/chat/completions")
+        assert client._openai_models_url().endswith("/v1beta/openai/models")
+
+        roi = np.full((60, 100, 3), 25, dtype=np.uint8)
+        res_ok = client.analyze_component_image(roi)
+        assert res_ok.ok is True
+        assert res_ok.part_number == "S8050"
+        assert state["last_payload"]["max_tokens"] >= 2048
+        assert ("POST", "/v1beta/openai/chat/completions") in state["paths"]
+
+        state["mode"] = "empty_length"
+        res_empty = client.analyze_component_image(roi)
+        assert res_empty.ok is False
+        assert "finish_reason=length" in res_empty.error
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_vision_client_gemini_reasoning_effort_timeout_and_400_fallback():
+    assert VisionClient._gemini_reasoning_effort("gemini-2.5-flash-lite") == "none"
+    assert VisionClient._gemini_reasoning_effort("gemini-3.5-flash-lite") == "low"
+
+    state = {"slow": False, "attempts": []}
+
+    class _GeminiCompatHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):  # noqa: A002
+            return
+
+        def _send(self, code: int, body: dict):
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            state["attempts"].append(body)
+            if state["slow"]:
+                time.sleep(0.8)
+                try:
+                    self._send(200, {"choices": []})
+                except Exception:
+                    pass
+                return
+            if "reasoning_effort" in body or "response_format" in body:
+                self._send(400, {"error": {"message": "unsupported fields"}})
+                return
+            reply = {
+                "marking_code": "A7",
+                "part_number": "BAV99",
+                "category": "Dual Diode",
+                "package": "SOT-23",
+                "pinout_text": "1:A1, 2:K2, 3:Common",
+                "specs": {"vrrm_v": 70},
+                "equivalents": "BAV99W",
+                "notes": "fallback ok",
+                "confidence": 0.9,
+            }
+            self._send(
+                200,
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": json.dumps(reply)},
+                        }
+                    ]
+                },
+            )
+
+    srv = HTTPServer(("127.0.0.1", 0), _GeminiCompatHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        client = VisionClient(
+            backend="openai_compat",
+            base_url=f"http://127.0.0.1:{port}/generativelanguage.googleapis.com/v1beta/openai",
+            model="gemini-3.5-flash-lite",
+            api_key="test-key",
+        )
+        res_fallback = client._analyze_via_openai_compat(None, "Identify A7")
+        assert res_fallback.ok is True
+        assert res_fallback.part_number == "BAV99"
+        assert len(state["attempts"]) == 2
+        assert state["attempts"][0].get("reasoning_effort") == "low"
+        assert state["attempts"][0].get("response_format") == {"type": "json_object"}
+        assert "reasoning_effort" not in state["attempts"][1]
+        assert "response_format" not in state["attempts"][1]
+
+        state["slow"] = True
+        client.timeout_sec = 0.3
+        res_timeout = client._analyze_via_openai_compat(None, "Identify slow")
+        assert res_timeout.ok is False
+        assert "zaman aşımına uğradı" in res_timeout.error
     finally:
         srv.shutdown()
         srv.server_close()

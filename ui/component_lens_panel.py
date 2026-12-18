@@ -56,6 +56,7 @@ class ComponentLensPanel(QFrame):
     mode_changed = Signal(str)
     settings_requested = Signal()
     close_requested = Signal()
+    rescan_mode_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -67,6 +68,8 @@ class ComponentLensPanel(QFrame):
         self._code_user_edited: bool = False
         self._report_added_count = 0
         self._api_url = "http://127.0.0.1:8766"
+        self._scan_mode_active: bool = False
+        self._history: list[tuple[ComponentAnalysisResult, Optional[np.ndarray]]] = []
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)
@@ -92,8 +95,10 @@ class ComponentLensPanel(QFrame):
         hdr.addWidget(self.close_btn)
         outer.addLayout(hdr)
 
-        # Quick single-hand action strip
-        qrow = QHBoxLayout()
+        # Quick single-hand action strip (scan mode)
+        self.scan_actions_bar = QWidget()
+        qrow = QHBoxLayout(self.scan_actions_bar)
+        qrow.setContentsMargins(0, 0, 0, 0)
         qrow.setSpacing(4)
         self.scan_btn = QPushButton("Tara (Space)")
         self.scan_btn.setObjectName("AccentBtn")
@@ -106,7 +111,33 @@ class ComponentLensPanel(QFrame):
         qrow.addWidget(self.scan_btn, 2)
         qrow.addWidget(self.rotate_btn, 1)
         qrow.addWidget(self.ocr_light_btn, 1)
-        outer.addLayout(qrow)
+        outer.addWidget(self.scan_actions_bar)
+
+        # Compact view-mode strip (when browsing 4K / Thermal / Overlay)
+        self.view_mode_bar = QWidget()
+        vrow = QHBoxLayout(self.view_mode_bar)
+        vrow.setContentsMargins(0, 0, 0, 0)
+        vrow.setSpacing(4)
+        view_lbl = QLabel("Kalıcı Pinout Görünümü")
+        view_lbl.setStyleSheet("color:#06B6D4; font-size:11px; font-weight:600;")
+        self.rescan_mode_btn = QPushButton("Tekrar Tara (L)")
+        self.rescan_mode_btn.setObjectName("AccentBtn")
+        self.rescan_mode_btn.setStyleSheet("padding:3px 8px; font-size:11px;")
+        vrow.addWidget(view_lbl, 1)
+        vrow.addWidget(self.rescan_mode_btn, 0)
+        outer.addWidget(self.view_mode_bar)
+
+        # Recent scanned components quick switcher
+        self.history_row_widget = QWidget()
+        hrow = QHBoxLayout(self.history_row_widget)
+        hrow.setContentsMargins(0, 0, 0, 0)
+        hrow.setSpacing(4)
+        hrow.addWidget(QLabel("Geçmiş:"))
+        self.history_combo = QComboBox()
+        self.history_combo.setToolTip("Son taranan/bulunan parçalara hızlı dönüş")
+        hrow.addWidget(self.history_combo, 1)
+        self.history_row_widget.setVisible(False)
+        outer.addWidget(self.history_row_widget)
 
         # Scrollable details area
         scroll = QScrollArea()
@@ -208,6 +239,19 @@ class ComponentLensPanel(QFrame):
         form.addRow("Muadiller:", self.equiv_val_lbl)
         s_lay.addLayout(form)
 
+        pin_hdr = QHBoxLayout()
+        pin_hdr.setSpacing(4)
+        pin_lbl = QLabel("Pin Şeması:")
+        pin_lbl.setStyleSheet("color:#94A3B8; font-size:11px; font-weight:600;")
+        self.pinout_rot_btn = QPushButton("↻ 90° (0°)")
+        self.pinout_rot_btn.setFixedHeight(22)
+        self.pinout_rot_btn.setStyleSheet("padding:1px 8px; font-size:11px;")
+        self.pinout_rot_btn.setToolTip("Pinout diyagramını mikroskoptaki çip yönüne göre 90° döndür")
+        pin_hdr.addWidget(pin_lbl)
+        pin_hdr.addStretch(1)
+        pin_hdr.addWidget(self.pinout_rot_btn)
+        s_lay.addLayout(pin_hdr)
+
         self.pinout_widget = PinoutDiagramWidget()
         s_lay.addWidget(self.pinout_widget)
 
@@ -260,7 +304,7 @@ class ComponentLensPanel(QFrame):
 
         row_ai = QHBoxLayout()
         row_ai.setSpacing(4)
-        self.ai_btn = QPushButton("AI ile Yorumla (OpenCode)")
+        self.ai_btn = QPushButton("AI ile Yorumla (Gemini)")
         self.ai_btn.setObjectName("CyanBtn")
         self.learn_btn = QPushButton("DB'ye Öğret")
         self.learn_btn.setEnabled(True)
@@ -281,7 +325,7 @@ class ComponentLensPanel(QFrame):
         self.inventory_btn = QPushButton("Envanterde Ara")
         self.inventory_btn.setToolTip("Parça JSON verisini üret veya harici envanter API'sini sorgula")
         self.ai_settings_btn = QPushButton("AI & API Ayarları")
-        self.ai_settings_btn.setToolTip("OpenCode / AI Sunucu & Envanter Ayarları")
+        self.ai_settings_btn.setToolTip("Gemini AI & Envanter Ayarları")
         row_inv.addWidget(self.inventory_btn, 1)
         row_inv.addWidget(self.ai_settings_btn, 1)
 
@@ -292,6 +336,9 @@ class ComponentLensPanel(QFrame):
 
         # Signals
         self.close_btn.clicked.connect(self.close_requested)
+        self.rescan_mode_btn.clicked.connect(self.rescan_mode_requested)
+        self.history_combo.currentIndexChanged.connect(self._on_history_selected)
+        self.pinout_rot_btn.clicked.connect(self._rotate_pinout_diagram)
         self.scan_btn.clicked.connect(self.scan_requested)
         self.rotate_btn.clicked.connect(self.rotate_requested)
         self.ocr_light_btn.toggled.connect(self.uvc_ocr_preset_toggled)
@@ -311,6 +358,86 @@ class ComponentLensPanel(QFrame):
         self.elektro_dec_btn.clicked.connect(lambda: self._emit_elektro_adjust(-1.0))
         self.elektro_inc_btn.clicked.connect(lambda: self._emit_elektro_adjust(1.0))
         self.elektro_add_new_btn.clicked.connect(self._emit_elektro_quick_add)
+        self.set_scan_mode(False)
+
+    def set_scan_mode(self, active: bool) -> None:
+        flag = bool(active)
+        self._scan_mode_active = flag
+        self.scan_actions_bar.setVisible(flag)
+        self.view_mode_bar.setVisible(not flag)
+        self.mode_combo.setVisible(flag)
+        self.close_btn.setText("Çık (Esc)" if flag else "Ayarlar")
+
+    def _rotate_pinout_diagram(self) -> None:
+        deg = self.pinout_widget.rotate_90()
+        self.pinout_rot_btn.setText(f"↻ 90° ({deg}°)")
+
+    def has_result(self) -> bool:
+        return self._current_result is not None
+
+    @staticmethod
+    def _history_entry_meta(result: ComponentAnalysisResult) -> tuple[tuple[str, str, str], str]:
+        if result.matches:
+            m0 = result.matches[0]
+            part = str(m0.get("part_number") or "").strip()
+            code = str(m0.get("marking_code") or result.detected_code or "").strip()
+            pkg = str(m0.get("package") or "").strip()
+            key = (part.upper(), code.upper(), pkg.upper())
+            if pkg and code:
+                label = f"{part or code} [{pkg}] ({code})"
+            elif pkg:
+                label = f"{part or code} [{pkg}]"
+            else:
+                label = part or code or "Bilinmeyen"
+            return key, label
+
+        code = str(result.detected_code or "").strip()
+        key = (code.upper(), str(result.source or "").upper(), "")
+        if result.color_band_result:
+            val = str(result.color_band_result.get("formatted_value") or "").strip()
+            label = f"{val or code or 'Direnç'} (Renk)"
+        elif result.passive_interpretations:
+            val = str(result.passive_interpretations[0].get("formatted_value") or "").strip()
+            label = f"{code} — {val}" if code and val else (val or code)
+        else:
+            label = code or "Bilinmeyen"
+        return key, label
+
+    def _record_history(
+        self,
+        result: ComponentAnalysisResult,
+        raw_roi_bgr: Optional[np.ndarray],
+    ) -> None:
+        has_content = bool(
+            result.matches
+            or (result.detected_code or "").strip()
+            or result.passive_interpretations
+            or result.color_band_result
+        )
+        if not has_content:
+            return
+
+        key, _ = self._history_entry_meta(result)
+        roi_copy = raw_roi_bgr.copy() if raw_roi_bgr is not None else None
+        filtered = [
+            (item_res, item_roi)
+            for item_res, item_roi in self._history
+            if self._history_entry_meta(item_res)[0] != key
+        ]
+        self._history = [(result, roi_copy)] + filtered[:9]
+
+        self.history_combo.blockSignals(True)
+        self.history_combo.clear()
+        for h_res, _ in self._history:
+            self.history_combo.addItem(self._history_entry_meta(h_res)[1])
+        self.history_combo.setCurrentIndex(0)
+        self.history_combo.blockSignals(False)
+        self.history_row_widget.setVisible(len(self._history) > 0)
+
+    def _on_history_selected(self, idx: int) -> None:
+        if 0 <= idx < len(self._history):
+            hist_res, hist_roi = self._history[idx]
+            self.display_result(hist_res, raw_roi_bgr=hist_roi, _from_history=True)
 
     def _refresh_ai_btn_tooltip(self, verified_code: str = "") -> None:
         if verified_code:
@@ -364,9 +491,8 @@ class ComponentLensPanel(QFrame):
             self.inventory_status_lbl.setText("Yerel REST API kapalı veya port meşgul.")
             self.inventory_status_lbl.setStyleSheet("color:#94A3B8; font-size:11px;")
 
-    def set_ai_backend_label(self, backend: str) -> None:
-        is_oc = str(backend or "opencode").lower() == "opencode"
-        self.ai_btn.setText("AI ile Yorumla (OpenCode)" if is_oc else "AI ile Yorumla (API)")
+    def set_ai_backend_label(self, _backend: str = "openai_compat") -> None:
+        self.ai_btn.setText("AI ile Yorumla (Gemini)")
 
     def set_busy(self, busy: bool, message: str = "") -> None:
         self.scan_btn.setEnabled(not busy)
@@ -465,9 +591,13 @@ class ComponentLensPanel(QFrame):
         self,
         result: ComponentAnalysisResult,
         raw_roi_bgr: Optional[np.ndarray] = None,
+        *,
+        _from_history: bool = False,
     ) -> None:
         self._current_result = result
         self.set_busy(False)
+        if not _from_history:
+            self._record_history(result, raw_roi_bgr)
 
         raw_pm = _bgr_to_pixmap(raw_roi_bgr)
         if raw_pm is not None:
@@ -580,6 +710,7 @@ class ComponentLensPanel(QFrame):
             self.limits_val_lbl.setText("-")
         self.equiv_val_lbl.setText(equiv)
         self.pinout_widget.set_component(pkg, pinout, part_number=part, category=cat)
+        self.pinout_rot_btn.setText(f"↻ 90° ({self.pinout_widget.rotation_deg()}°)")
         self.pinout_raw_lbl.setText(f"Pinout: {pinout}" if pinout else "")
         self.learn_btn.setEnabled(True)
 
