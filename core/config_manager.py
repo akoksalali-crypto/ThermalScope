@@ -134,6 +134,28 @@ class ReportDefaults:
 
 
 @dataclass
+class ComponentLensConfig:
+    api_enabled: bool = True
+    api_host: str = "127.0.0.1"
+    api_port: int = 8766
+    vision_backend: str = "opencode"  # "opencode" or "openai_compat"
+    vision_base_url: str = "http://127.0.0.1:4096"
+    vision_provider_id: str = ""
+    vision_model: str = ""
+    vision_username: str = "opencode"
+    vision_api_key: str = ""
+    vision_timeout_sec: float = 45.0
+    vision_proxy_url: str = ""  # Deprecated alias kept for old config.json compatibility
+    roi_width_ratio: float = 0.34
+    roi_height_ratio: float = 0.28
+    auto_rotate_ocr: bool = True
+    burst_frame_count: int = 4
+    auto_uvc_ocr_preset: bool = False
+    keep_thermal_active: bool = True
+    inventory_endpoint_url: str = "http://127.0.0.1:8765"
+
+
+@dataclass
 class AppConfig:
     kiosk_mode: bool = False
     display_mode: str = "OVERLAY"
@@ -152,6 +174,7 @@ class AppConfig:
         }
     )
     report_defaults: ReportDefaults = field(default_factory=ReportDefaults)
+    component_lens: ComponentLensConfig = field(default_factory=ComponentLensConfig)
 
     def current_alignment(self) -> AlignmentProfile:
         if self.active_alignment_profile in self.alignment_profiles:
@@ -212,6 +235,8 @@ class ConfigManager:
             cfg.camera = _filter_dataclass(CameraConfig, raw["camera"])
         if isinstance(raw.get("thermal"), dict):
             cfg.thermal = _filter_dataclass(ThermalConfig, raw["thermal"])
+        if isinstance(raw.get("component_lens"), dict):
+            cfg.component_lens = _filter_dataclass(ComponentLensConfig, raw["component_lens"])
         if isinstance(raw.get("report_defaults"), dict):
             cfg.report_defaults = _filter_dataclass(ReportDefaults, raw["report_defaults"])
             rd = cfg.report_defaults

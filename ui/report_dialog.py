@@ -53,6 +53,7 @@ class RepairReportDialog(QDialog):
         on_defaults_updated: Callable[[str, str, str], None],
         thermal_curve_provider: Optional[Callable[[], Optional[dict]]] = None,
         on_history_updated: Optional[Callable[[str, str, str], None]] = None,
+        initial_notes: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -164,6 +165,8 @@ class RepairReportDialog(QDialog):
         self.notes_edit = QPlainTextEdit()
         self.notes_edit.setMaximumHeight(68)
         self.notes_edit.setPlaceholderText("Teknisyen ölçüm notları ve test sonucu...")
+        if initial_notes and initial_notes.strip():
+            self.notes_edit.setPlainText(initial_notes.strip())
 
         form.addRow("Servis / Firma Adı:", self.company_edit)
         form.addRow("Firma Logosu:", logo_row)

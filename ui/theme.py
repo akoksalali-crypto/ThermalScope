@@ -52,7 +52,7 @@ QTabBar::tab {
     color: #94A3B8;
     border: 1px solid #2A313B;
     border-bottom: none;
-    padding: 6px 9px;
+    padding: 6px 7px;
     border-top-left-radius: 4px;
     border-top-right-radius: 4px;
     font-weight: 600;

@@ -46,3 +46,22 @@ def reports_dir() -> Path:
     path = app_root_dir() / "reports"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def data_dir() -> Path:
+    """Return (and ensure) the writable runtime data directory."""
+    path = app_root_dir() / "data"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def components_db_path() -> Path:
+    """Return path to the local-first SQLite components database."""
+    return data_dir() / "components.db"
+
+
+def component_scans_dir() -> Path:
+    """Return (and ensure) the ComponentLens scan archive directory."""
+    path = captures_dir() / "component_scans"
+    path.mkdir(parents=True, exist_ok=True)
+    return path

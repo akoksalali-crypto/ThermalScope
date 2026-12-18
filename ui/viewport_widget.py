@@ -40,6 +40,7 @@ class ViewportWidget(QWidget):
     cursor_telemetry = Signal(float, float, object)  # norm_x, norm_y, temp_c_or_None
     alignment_drag_delta = Signal(float, float)  # dx_src_px, dy_src_px
     alignment_scale_delta = Signal(float)  # delta_scale
+    component_roi_changed = Signal(tuple)  # (nx0, ny0, nx1, ny1)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -86,6 +87,14 @@ class ViewportWidget(QWidget):
         self._flash_timer.setInterval(24)
         self._flash_timer.timeout.connect(self._tick_flash)
 
+        # ComponentLens interactive ROI overlay
+        self._component_lens_active: bool = False
+        self._comp_roi_norm: tuple[float, float, float, float] = (0.33, 0.36, 0.67, 0.64)
+        self._comp_rot_deg: int = 0
+        self._comp_dragging: bool = False
+        self._comp_resizing: bool = False
+        self._comp_drag_offset: tuple[float, float] = (0.0, 0.0)
+
     def trigger_flash(self) -> None:
         self._flash_alpha = 0.48
         self._flash_timer.start()
@@ -127,6 +136,32 @@ class ViewportWidget(QWidget):
     def set_pip_rect_norm(self, rect_norm: list[float]) -> None:
         if len(rect_norm) == 4:
             self._pip_norm = list(rect_norm)
+
+    def set_component_lens_active(self, active: bool) -> None:
+        self._component_lens_active = bool(active)
+        self._comp_dragging = False
+        self._comp_resizing = False
+        self.update()
+
+    def set_component_roi_norm(self, rect_norm: tuple[float, float, float, float]) -> None:
+        x0, y0, x1, y1 = [max(0.02, min(0.98, float(v))) for v in rect_norm]
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if y1 < y0:
+            y0, y1 = y1, y0
+        if (x1 - x0) < 0.06:
+            x1 = min(0.98, x0 + 0.06)
+        if (y1 - y0) < 0.06:
+            y1 = min(0.98, y0 + 0.06)
+        self._comp_roi_norm = (x0, y0, x1, y1)
+        self.update()
+
+    def get_component_roi_norm(self) -> tuple[float, float, float, float]:
+        return self._comp_roi_norm
+
+    def set_component_rotation_deg(self, deg: int) -> None:
+        self._comp_rot_deg = int(deg) % 360
+        self.update()
 
     def update_frame(self, qimage: QImage, meta: CompositeMeta) -> None:
         self._qimage = qimage
@@ -280,6 +315,21 @@ class ViewportWidget(QWidget):
             self._active_homography_idx = best_idx
             return
 
+        if self._tool == InteractionTool.NONE and self._component_lens_active:
+            rx0, ry0, rx1, ry1 = self._comp_roi_norm
+            p0 = self._norm_to_widget(rx0, ry0)
+            p1 = self._norm_to_widget(rx1, ry1)
+            grip = QRect(p1.x() - 18, p1.y() - 18, 24, 24)
+            roi_rect = QRect(p0, p1).normalized()
+            if grip.contains(pos):
+                self._comp_resizing = True
+                return
+            if roi_rect.contains(pos):
+                self._comp_dragging = True
+                self._comp_drag_offset = (nx - rx0, ny - ry0)
+                self.setCursor(Qt.CursorShape.SizeAllCursor)
+                return
+
         if self._tool == InteractionTool.NONE and self._meta is not None:
             if (
                 self._meta.display_mode == DisplayMode.PIP
@@ -355,6 +405,26 @@ class ViewportWidget(QWidget):
             )
             return
 
+        if self._comp_dragging:
+            rx0, ry0, rx1, ry1 = self._comp_roi_norm
+            rw, rh = rx1 - rx0, ry1 - ry0
+            ox, oy = self._comp_drag_offset
+            nx0 = max(0.02, min(0.98 - rw, nx - ox))
+            ny0 = max(0.02, min(0.98 - rh, ny - oy))
+            self._comp_roi_norm = (nx0, ny0, nx0 + rw, ny0 + rh)
+            self.component_roi_changed.emit(self._comp_roi_norm)
+            self.update()
+            return
+
+        if self._comp_resizing:
+            rx0, ry0, _, _ = self._comp_roi_norm
+            nx1 = max(rx0 + 0.08, min(0.98, nx))
+            ny1 = max(ry0 + 0.08, min(0.98, ny))
+            self._comp_roi_norm = (rx0, ry0, nx1, ny1)
+            self.component_roi_changed.emit(self._comp_roi_norm)
+            self.update()
+            return
+
         if self._pip_dragging:
             ox, oy = self._pip_drag_offset
             w, h = self._pip_norm[2], self._pip_norm[3]
@@ -389,6 +459,12 @@ class ViewportWidget(QWidget):
 
         if self._align_dragging:
             self._align_dragging = False
+            self.set_tool(self._tool)
+            return
+
+        if self._comp_dragging or self._comp_resizing:
+            self._comp_dragging = False
+            self._comp_resizing = False
             self.set_tool(self._tool)
             return
 
@@ -451,6 +527,10 @@ class ViewportWidget(QWidget):
                 p.setPen(QPen(col, 2, Qt.PenStyle.DashLine))
                 p.drawRect(QRect(w1, w2).normalized())
 
+        # ComponentLens target ROI frame
+        if self._component_lens_active:
+            self._draw_component_roi(p)
+
         # Live cursor temperature badge
         if self._hover_pos is not None and self._hover_temp_c is not None:
             unit = "ΔT" if self._hover_is_delta else "°C"
@@ -490,3 +570,54 @@ class ViewportWidget(QWidget):
         p.drawRoundedRect(box, 8, 8)
         p.setPen(QColor("#F8FAFC"))
         p.drawText(box, Qt.AlignmentFlag.AlignCenter, self._toast_text)
+
+    def _draw_component_roi(self, p: QPainter) -> None:
+        r = self._draw_rect
+        if r.isEmpty():
+            return
+        rx0, ry0, rx1, ry1 = self._comp_roi_norm
+        tl = self._norm_to_widget(rx0, ry0)
+        br = self._norm_to_widget(rx1, ry1)
+        roi = QRect(tl, br).normalized()
+
+        # Subtle dark vignette outside ROI to spotlight target component
+        shade = QColor(8, 12, 18, 95)
+        p.fillRect(QRect(r.left(), r.top(), r.width(), max(0, roi.top() - r.top())), shade)
+        p.fillRect(QRect(r.left(), roi.bottom() + 1, r.width(), max(0, r.bottom() - roi.bottom())), shade)
+        p.fillRect(QRect(r.left(), roi.top(), max(0, roi.left() - r.left()), roi.height()), shade)
+        p.fillRect(QRect(roi.right() + 1, roi.top(), max(0, r.right() - roi.right()), roi.height()), shade)
+
+        # Main cyan frame + amber corner brackets
+        p.setPen(QPen(QColor("#06B6D4"), 1.8))
+        p.drawRect(roi)
+
+        c_len = max(10, min(20, min(roi.width(), roi.height()) // 5))
+        p.setPen(QPen(QColor("#F59E0B"), 3.0))
+        # TL
+        p.drawLine(roi.left(), roi.top(), roi.left() + c_len, roi.top())
+        p.drawLine(roi.left(), roi.top(), roi.left(), roi.top() + c_len)
+        # TR
+        p.drawLine(roi.right(), roi.top(), roi.right() - c_len, roi.top())
+        p.drawLine(roi.right(), roi.top(), roi.right(), roi.top() + c_len)
+        # BL
+        p.drawLine(roi.left(), roi.bottom(), roi.left() + c_len, roi.bottom())
+        p.drawLine(roi.left(), roi.bottom(), roi.left(), roi.bottom() - c_len)
+        # BR resize handle
+        p.drawLine(roi.right(), roi.bottom(), roi.right() - c_len, roi.bottom())
+        p.drawLine(roi.right(), roi.bottom(), roi.right(), roi.bottom() - c_len)
+        p.fillRect(QRect(roi.right() - 8, roi.bottom() - 8, 8, 8), QColor("#F59E0B"))
+
+        # Top HUD label
+        rot_tag = f" | {self._comp_rot_deg}°" if self._comp_rot_deg else ""
+        label = f"COMPONENT LENS ROI{rot_tag}  [Space: Tara | R: 90° | S: Kaydet | Esc: Çık]"
+        p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        fm = p.fontMetrics()
+        lw = fm.horizontalAdvance(label) + 16
+        lx = max(r.left() + 4, min(r.right() - lw - 4, roi.center().x() - lw // 2))
+        ly = max(r.top() + 4, roi.top() - 24)
+        lbox = QRect(lx, ly, lw, 20)
+        p.fillRect(lbox, QColor(15, 23, 42, 220))
+        p.setPen(QPen(QColor("#06B6D4"), 1))
+        p.drawRect(lbox)
+        p.setPen(QColor("#E2E8F0"))
+        p.drawText(lbox, Qt.AlignmentFlag.AlignCenter, label)

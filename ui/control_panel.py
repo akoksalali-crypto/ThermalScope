@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -30,8 +32,16 @@ from core.camera_discovery import (
     DEMO_MICROSCOPE_INDEX,
     DEMO_THERMAL_INDEX,
 )
-from core.config_manager import AlignmentProfile, AppConfig, RESOLUTION_PRESETS, RulerProfile
+from core.config_manager import (
+    AlignmentProfile,
+    AppConfig,
+    ComponentLensConfig,
+    RESOLUTION_PRESETS,
+    RulerProfile,
+)
 from core.thermal_parser import PALETTE_NAMES
+from services.elektro_client import ElektroClient
+from services.vision_client import AI_VISION_PRESETS, VisionClient
 from ui.viewport_widget import InteractionTool
 
 
@@ -79,6 +89,7 @@ class ControlPanel(QFrame):
     record_toggled = Signal(bool)
     report_dialog_requested = Signal()
     open_captures_folder_requested = Signal()
+    component_lens_settings_saved = Signal(object)  # ComponentLensConfig
 
     UVC_PRESETS: dict[str, dict[str, int]] = {
         "Parlak Lehim": {
@@ -105,6 +116,14 @@ class ControlPanel(QFrame):
             "sharpness": 78,
             "wb_temp": 5000,
         },
+        "SMD OCR (Lazer)": {
+            "brightness": 44,
+            "exposure": -7,
+            "contrast": 72,
+            "saturation": 20,
+            "sharpness": 82,
+            "wb_temp": 5000,
+        },
     }
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -113,6 +132,8 @@ class ControlPanel(QFrame):
         self.setFixedWidth(372)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
         self._block_signals = False
+        self._cl_cfg_base = ComponentLensConfig()
+        self._ai_providers_cache: list[dict] = []
         self._uvc_debounce_timer = QTimer(self)
         self._uvc_debounce_timer.setSingleShot(True)
         self._uvc_debounce_timer.setInterval(70)
@@ -130,6 +151,7 @@ class ControlPanel(QFrame):
         self._build_alignment_tab()
         self._build_ruler_tab()
         self._build_report_tab()
+        self._build_ai_lens_tab()
 
     def _wrap_scroll(self, inner: QWidget) -> QScrollArea:
         sa = QScrollArea()
@@ -284,10 +306,12 @@ class ControlPanel(QFrame):
         self.uvc_preset_solder_btn = QPushButton("Parlak Lehim")
         self.uvc_preset_pcb_btn = QPushButton("Mat PCB")
         self.uvc_preset_bga_btn = QPushButton("BGA Yakın")
+        self.uvc_preset_ocr_btn = QPushButton("SMD OCR")
         for btn, tip in (
             (self.uvc_preset_solder_btn, "Parlak lehim yansımasını azaltır (düşük parlaklık/pozlama)"),
             (self.uvc_preset_pcb_btn, "Standart mat anakart incelemesi için dengeli ışık"),
             (self.uvc_preset_bga_btn, "Yüksek keskinlik ve kontrast ile BGA/pin inceleme"),
+            (self.uvc_preset_ocr_btn, "Lazer kazımalı SMD yazıları için yüksek kontrast / düşük parlama"),
         ):
             btn.setStyleSheet("padding: 3px 4px; font-size: 11px;")
             btn.setToolTip(tip)
@@ -390,6 +414,7 @@ class ControlPanel(QFrame):
         self.uvc_preset_solder_btn.clicked.connect(lambda: self.apply_uvc_preset("Parlak Lehim"))
         self.uvc_preset_pcb_btn.clicked.connect(lambda: self.apply_uvc_preset("Mat PCB"))
         self.uvc_preset_bga_btn.clicked.connect(lambda: self.apply_uvc_preset("BGA Yakın"))
+        self.uvc_preset_ocr_btn.clicked.connect(lambda: self.apply_uvc_preset("SMD OCR (Lazer)"))
         self.driver_settings_btn.clicked.connect(self.camera_driver_settings_requested)
         self.uvc_reset_btn.clicked.connect(self.camera_uvc_reset_requested)
         self.auto_power_chk.toggled.connect(
@@ -857,6 +882,237 @@ class ControlPanel(QFrame):
 
         self.tabs.addTab(self._wrap_scroll(w), "Rapor")
 
+    def _build_ai_lens_tab(self) -> None:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(8)
+
+        gb_ai = QGroupBox("AI Vision Sunucusu (OpenCode / API)")
+        form_ai = QFormLayout(gb_ai)
+        form_ai.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form_ai.setSpacing(6)
+
+        self.ai_backend_combo = self._configure_combo(QComboBox())
+        self.ai_backend_combo.addItem("OpenCode Sunucusu", "opencode")
+        self.ai_backend_combo.addItem("OpenAI Uyumlu API", "openai_compat")
+
+        self.ai_base_url_edit = QLineEdit("http://127.0.0.1:4096")
+        self.ai_base_url_edit.setPlaceholderText("http://127.0.0.1:28894")
+
+        self.ai_provider_combo = self._configure_combo(QComboBox())
+        self.ai_provider_combo.setEditable(True)
+        if self.ai_provider_combo.lineEdit() is not None:
+            self.ai_provider_combo.lineEdit().setPlaceholderText("Boş = OpenCode varsayılanı")
+
+        self.ai_model_combo = self._configure_combo(QComboBox())
+        self.ai_model_combo.setEditable(True)
+        if self.ai_model_combo.lineEdit() is not None:
+            self.ai_model_combo.lineEdit().setPlaceholderText("Boş = Sunucu varsayılanı")
+
+        self.ai_username_edit = QLineEdit("opencode")
+
+        key_row = QHBoxLayout()
+        key_row.setContentsMargins(0, 0, 0, 0)
+        key_row.setSpacing(4)
+        self.ai_api_key_edit = QLineEdit()
+        self.ai_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ai_api_key_edit.setPlaceholderText("OpenCode şifresi / API Key")
+        self.ai_show_key_chk = QCheckBox("Göster")
+        key_row.addWidget(self.ai_api_key_edit, 1)
+        key_row.addWidget(self.ai_show_key_chk)
+
+        self.ai_timeout_spin = QSpinBox()
+        self.ai_timeout_spin.setRange(5, 180)
+        self.ai_timeout_spin.setSuffix(" sn")
+        self.ai_timeout_spin.setValue(45)
+
+        self.ai_test_btn = QPushButton("Bağlantıyı Test Et & Modelleri Getir")
+        self.ai_test_btn.setObjectName("CyanBtn")
+        self.ai_test_status_lbl = QLabel("Hazır")
+        self.ai_test_status_lbl.setWordWrap(True)
+        self.ai_test_status_lbl.setStyleSheet("color: #94A3B8; font-size: 11px;")
+
+        preset_grid = QGridLayout()
+        preset_grid.setContentsMargins(0, 0, 0, 0)
+        preset_grid.setSpacing(4)
+        self.ai_preset_btns: dict[str, QPushButton] = {}
+        for idx, (pkey, label, tip) in enumerate((
+            ("OpenCode", "OpenCode", "Yerel OpenCode sunucusu (:28894 / :4096)"),
+            ("Gemini API", "Gemini API", "Google AI Studio tek anahtarlı bulut Vision"),
+            ("Ollama", "Ollama (Offline)", "İnternetsiz yerel model (qwen2.5vl:3b)"),
+            ("LM Studio", "LM Studio", "İnternetsiz yerel LM Studio sunucusu (:1234)"),
+        )):
+            btn = QPushButton(label)
+            btn.setStyleSheet("padding: 3px 4px; font-size: 11px;")
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _c, k=pkey: self.apply_ai_vision_preset(k))
+            preset_grid.addWidget(btn, idx // 2, idx % 2)
+            self.ai_preset_btns[pkey] = btn
+
+        form_ai.addRow("Hazır Profil:", preset_grid)
+        form_ai.addRow("Sunucu Tipi:", self.ai_backend_combo)
+        form_ai.addRow("Sunucu URL:", self.ai_base_url_edit)
+        form_ai.addRow("Provider ID:", self.ai_provider_combo)
+        form_ai.addRow("Model ID:", self.ai_model_combo)
+        form_ai.addRow("Kullanıcı:", self.ai_username_edit)
+        form_ai.addRow("Şifre / Key:", key_row)
+        form_ai.addRow("Zaman Aşımı:", self.ai_timeout_spin)
+        form_ai.addRow(self.ai_test_btn)
+        form_ai.addRow(self.ai_test_status_lbl)
+        lay.addWidget(gb_ai)
+
+        gb_inv = QGroupBox("ComponentLens & Envanter API")
+        form_inv = QFormLayout(gb_inv)
+        form_inv.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form_inv.setSpacing(6)
+
+        self.cl_api_enabled_chk = QCheckBox("Yerel REST API & SSE Sunucusu Aktif")
+        self.cl_api_port_spin = QSpinBox()
+        self.cl_api_port_spin.setRange(1024, 65535)
+        self.cl_api_port_spin.setValue(8766)
+        self.cl_inv_url_edit = QLineEdit()
+        self.cl_inv_url_edit.setPlaceholderText("http://127.0.0.1:8765 (Elektro Wi-Fi Sunucu)")
+        self.cl_elektro_test_btn = QPushButton("Elektro Bağlantı Testi (:8765)")
+        self.cl_elektro_status_lbl = QLabel("")
+        self.cl_elektro_status_lbl.setWordWrap(True)
+        self.cl_elektro_status_lbl.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self.cl_keep_thermal_chk = QCheckBox("Termal Füzyon (Sıcaklık Okuma)")
+        self.cl_auto_rotate_chk = QCheckBox("Otomatik 4-Yön OCR Rotasyonu")
+
+        form_inv.addRow(self.cl_api_enabled_chk)
+        form_inv.addRow("Yerel Port:", self.cl_api_port_spin)
+        form_inv.addRow("Elektro URL:", self.cl_inv_url_edit)
+        form_inv.addRow(self.cl_elektro_test_btn)
+        form_inv.addRow(self.cl_elektro_status_lbl)
+        form_inv.addRow(self.cl_keep_thermal_chk)
+        form_inv.addRow(self.cl_auto_rotate_chk)
+        lay.addWidget(gb_inv)
+
+        self.ai_save_btn = QPushButton("AI & Lens Ayarlarını Kaydet")
+        self.ai_save_btn.setObjectName("AccentBtn")
+        self.ai_save_btn.setMinimumHeight(34)
+        lay.addWidget(self.ai_save_btn)
+        lay.addStretch(1)
+
+        self.ai_show_key_chk.toggled.connect(
+            lambda show: self.ai_api_key_edit.setEchoMode(
+                QLineEdit.EchoMode.Normal if show else QLineEdit.EchoMode.Password
+            )
+        )
+        self.ai_backend_combo.currentIndexChanged.connect(self._on_ai_backend_changed)
+        self.ai_provider_combo.currentTextChanged.connect(self._on_ai_provider_changed)
+        self.ai_test_btn.clicked.connect(self._run_ai_connection_test)
+        self.cl_elektro_test_btn.clicked.connect(self._run_elektro_connection_test)
+        self.ai_save_btn.clicked.connect(self._emit_component_lens_settings)
+
+        self.tabs.addTab(self._wrap_scroll(w), "AI")
+
+    def apply_ai_vision_preset(self, preset_name: str) -> None:
+        preset = AI_VISION_PRESETS.get(preset_name)
+        if not preset:
+            return
+        b_idx = self.ai_backend_combo.findData(preset["backend"])
+        if b_idx >= 0:
+            self.ai_backend_combo.setCurrentIndex(b_idx)
+        self.ai_base_url_edit.setText(preset["base_url"])
+        self.ai_provider_combo.setEditText(preset["provider_id"])
+        self.ai_model_combo.setEditText(preset["model"])
+        self.ai_username_edit.setText(preset["username"])
+        self._on_ai_backend_changed()
+        self.ai_test_status_lbl.setText(preset["hint"])
+        self.ai_test_status_lbl.setStyleSheet("color: #06B6D4; font-size: 11px;")
+
+    def _on_ai_backend_changed(self) -> None:
+        is_oc = str(self.ai_backend_combo.currentData() or "opencode") == "opencode"
+        self.ai_provider_combo.setEnabled(is_oc)
+        self.ai_username_edit.setEnabled(is_oc)
+        self.ai_base_url_edit.setPlaceholderText(
+            "http://127.0.0.1:4096" if is_oc else "http://127.0.0.1:11434/v1"
+        )
+
+    def _on_ai_provider_changed(self, pid: str) -> None:
+        clean_pid = pid.strip()
+        if not self._ai_providers_cache:
+            return
+        cur_model = self.ai_model_combo.currentText().strip()
+        self.ai_model_combo.blockSignals(True)
+        self.ai_model_combo.clear()
+        for p in self._ai_providers_cache:
+            if not clean_pid or p["id"] == clean_pid:
+                for mid in p.get("models", []):
+                    self.ai_model_combo.addItem(mid if clean_pid else f"{p['id']}/{mid}")
+        self.ai_model_combo.setEditText(cur_model)
+        self.ai_model_combo.blockSignals(False)
+
+    def _run_ai_connection_test(self) -> None:
+        self.ai_test_status_lbl.setText("Test ediliyor...")
+        self.ai_test_status_lbl.setStyleSheet("color: #F59E0B; font-size: 11px;")
+        client = VisionClient(
+            backend=str(self.ai_backend_combo.currentData() or "opencode"),
+            base_url=self.ai_base_url_edit.text().strip(),
+            provider_id=self.ai_provider_combo.currentText().strip(),
+            model=self.ai_model_combo.currentText().strip(),
+            username=self.ai_username_edit.text().strip() or "opencode",
+            api_key=self.ai_api_key_edit.text().strip(),
+            timeout_sec=float(self.ai_timeout_spin.value()),
+        )
+        res = client.test_connection(timeout_sec=4.0)
+        ok = bool(res.get("ok"))
+        self.ai_test_status_lbl.setText(str(res.get("message", "")))
+        self.ai_test_status_lbl.setStyleSheet(
+            f"color: {'#22C55E' if ok else '#EF4444'}; font-size: 11px; font-weight: 600;"
+        )
+        if not ok:
+            return
+        providers = res.get("providers") or []
+        models = res.get("models") or []
+        self._ai_providers_cache = providers
+        if providers:
+            cur_pid = self.ai_provider_combo.currentText().strip()
+            self.ai_provider_combo.blockSignals(True)
+            self.ai_provider_combo.clear()
+            for p in providers:
+                self.ai_provider_combo.addItem(p["id"])
+            self.ai_provider_combo.setEditText(cur_pid)
+            self.ai_provider_combo.blockSignals(False)
+            self._on_ai_provider_changed(cur_pid)
+        elif models:
+            cur_m = self.ai_model_combo.currentText().strip()
+            self.ai_model_combo.blockSignals(True)
+            self.ai_model_combo.clear()
+            for m in models:
+                self.ai_model_combo.addItem(m)
+            self.ai_model_combo.setEditText(cur_m)
+            self.ai_model_combo.blockSignals(False)
+
+    def _run_elektro_connection_test(self) -> None:
+        url = self.cl_inv_url_edit.text().strip() or "http://127.0.0.1:8765"
+        res = ElektroClient(base_url=url, timeout_sec=2.5).test_status()
+        ok = bool(res.get("ok"))
+        self.cl_elektro_status_lbl.setText(str(res.get("message", "")))
+        self.cl_elektro_status_lbl.setStyleSheet(
+            f"color: {'#22C55E' if ok else '#F59E0B'}; font-size: 11px; font-weight: 600;"
+        )
+
+    def _emit_component_lens_settings(self) -> None:
+        cfg = replace(self._cl_cfg_base)
+        cfg.vision_backend = str(self.ai_backend_combo.currentData() or "opencode")
+        cfg.vision_base_url = self.ai_base_url_edit.text().strip() or "http://127.0.0.1:4096"
+        cfg.vision_provider_id = self.ai_provider_combo.currentText().strip()
+        cfg.vision_model = self.ai_model_combo.currentText().strip()
+        cfg.vision_username = self.ai_username_edit.text().strip() or "opencode"
+        cfg.vision_api_key = self.ai_api_key_edit.text().strip()
+        cfg.vision_timeout_sec = float(self.ai_timeout_spin.value())
+        cfg.vision_proxy_url = ""
+        cfg.api_enabled = self.cl_api_enabled_chk.isChecked()
+        cfg.api_port = int(self.cl_api_port_spin.value())
+        cfg.inventory_endpoint_url = self.cl_inv_url_edit.text().strip()
+        cfg.keep_thermal_active = self.cl_keep_thermal_chk.isChecked()
+        cfg.auto_rotate_ocr = self.cl_auto_rotate_chk.isChecked()
+        self._cl_cfg_base = replace(cfg)
+        self.component_lens_settings_saved.emit(cfg)
+
     def _emit_camera_change(self) -> None:
         if self._block_signals:
             return
@@ -997,6 +1253,8 @@ class ControlPanel(QFrame):
                     break
         finally:
             self._block_signals = False
+        self._cl_cfg_base = ComponentLensConfig()
+        self._ai_providers_cache: list[dict] = []
         self._uvc_debounce_timer = QTimer(self)
         self._uvc_debounce_timer.setSingleShot(True)
         self._uvc_debounce_timer.setInterval(70)
@@ -1081,6 +1339,24 @@ class ControlPanel(QFrame):
                 self.ruler_profile_combo.addItem(name)
             self.ruler_profile_combo.setCurrentText(cfg.active_ruler_profile)
             self._set_ruler_fields(cfg.current_ruler())
+
+            # ComponentLens / AI Vision
+            cl = cfg.component_lens
+            self._cl_cfg_base = replace(cl)
+            b_idx = self.ai_backend_combo.findData(str(cl.vision_backend or "opencode"))
+            self.ai_backend_combo.setCurrentIndex(max(0, b_idx))
+            self.ai_base_url_edit.setText(str(cl.vision_base_url or "http://127.0.0.1:4096"))
+            self.ai_provider_combo.setEditText(str(cl.vision_provider_id or ""))
+            self.ai_model_combo.setEditText(str(cl.vision_model or ""))
+            self.ai_username_edit.setText(str(cl.vision_username or "opencode"))
+            self.ai_api_key_edit.setText(str(cl.vision_api_key or ""))
+            self.ai_timeout_spin.setValue(max(5, min(180, int(round(float(cl.vision_timeout_sec or 45.0))))))
+            self.cl_api_enabled_chk.setChecked(bool(cl.api_enabled))
+            self.cl_api_port_spin.setValue(max(1024, min(65535, int(cl.api_port or 8766))))
+            self.cl_inv_url_edit.setText(str(cl.inventory_endpoint_url or ""))
+            self.cl_keep_thermal_chk.setChecked(bool(cl.keep_thermal_active))
+            self.cl_auto_rotate_chk.setChecked(bool(cl.auto_rotate_ocr))
+            self._on_ai_backend_changed()
         finally:
             self._block_signals = False
 

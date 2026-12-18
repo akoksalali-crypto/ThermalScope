@@ -11,10 +11,11 @@ ThermalScope; 4K/FHD USB mikroskop (ör. Hayear HY-6210S) ile radyometrik **Infi
 4. [Ana Arayüz Rehberi](#4-ana-arayüz-rehberi)
 5. [Sağ Kontrol Paneli Sekmeleri](#5-sağ-kontrol-paneli-sekmeleri)
 6. [Canlı Sıcaklık–Zaman Isınma Grafiği (`G`)](#6-canlı-sıcaklıkzaman-ısınma-grafiği-g)
-7. [Pratik Arıza Teşhis İş Akışları](#7-pratik-arıza-teşhis-iş-akışları)
-8. [Masaüstü Sistem Tepsisi ve Kiosk Modu](#8-masaüstü-sistem-tepsisi-ve-kiosk-modu)
-9. [Tam Klavye Kısayolları ve Fare Hareketleri](#9-tam-klavye-kısayolları-ve-fare-hareketleri)
-10. [Klasör Yapısı ve Sorun Giderme](#10-klasör-yapısı-ve-sorun-giderme)
+7. [ComponentLens — SMD Parça Tanıma ve Envanter Köprüsü (`L`)](#7-componentlens--smd-parça-tanıma-ve-envanter-köprüsü-l)
+8. [Pratik Arıza Teşhis İş Akışları](#8-pratik-arıza-teşhis-iş-akışları)
+9. [Masaüstü Sistem Tepsisi ve Kiosk Modu](#9-masaüstü-sistem-tepsisi-ve-kiosk-modu)
+10. [Tam Klavye Kısayolları ve Fare Hareketleri](#10-tam-klavye-kısayolları-ve-fare-hareketleri)
+11. [Klasör Yapısı ve Sorun Giderme](#11-klasör-yapısı-ve-sorun-giderme)
 
 ---
 
@@ -97,6 +98,7 @@ Kamera PC'ye takıldığı halde listede görünmüyorsa (özellikle daha önce 
   - **`F5 Bindirme`:** Termal katmanı mikroskop görüntüsü üzerine şeffaf bindirme (ayarlanabilir opaklık)
   - **`F6 Kıyas`:** Sol tarafta sabit referans kart karesi, sağ tarafta canlı kart (sağlam/arızalı kart karşılaştırması)
   - **`F7 Referans`:** Kıyas modu (`F6`) için anlık karttan referans karesi yakalar ve `F6` moduna geçer
+  - **`Komponent (L)`:** Canlı mikroskop görüntüsü üzerinde ROI hedef çerçevesiyle SMD parça tanıma (**ComponentLens**) modunu açar/kapatır
 - **Hızlı Kontrol Düğmeleri:**
   - **`Dondur (Space)`:** Görüntüyü ve sıcaklık akışını dondurur / devam ettirir.
   - **`Artı (C)`:** TBK R-2201 tarzı merkez hedefleme artısını ve anlık hedef sıcaklığı rozetini açar/kapatır.
@@ -122,7 +124,7 @@ Soldan sağa sırasıyla:
 - **Donanım Seçimi:** 4K Mikroskop ve Termal P2 Pro cihaz seçimi, çözünürlük önayarları (`4K 30fps`, `1080p 60fps`, `720p 60fps`), en-boy oranı (`Sığdır`, `Doldur`, `Esnet`), yatay/dikey ayna ve `0°/90°/180°/270°` döndürme.
 - **Kameraları Yenile / Açılışta Kiosk Modu:** USB değişimlerini yeniden tarar; Kiosk açılış tercihini kaydeder.
 - **Mikroskop Görüntü (UVC):**
-  - **Işık Modu Hızlı Önayarları:** **`Parlak Lehim`** (yansımayı azaltır), **`Mat PCB`** (dengeli inceleme), **`BGA Yakın`** (yüksek keskinlik/kontrast).
+  - **Işık Modu Hızlı Önayarları:** **`Parlak Lehim`** (yansımayı azaltır), **`Mat PCB`** (dengeli inceleme), **`BGA Yakın`** (yüksek keskinlik/kontrast), **`SMD OCR`** (lazer kazımalı SMD yazıları için yüksek kontrast ve düşük parlama).
   - **`[-]` `[Slider]` `[+]` Kontrolleri:** Parlaklık, Pozlama (`0=Oto`, `-1..-13=Manuel`), Kontrast, Doygunluk, Keskinlik ve Beyaz Dengesi (`Oto` veya `2800K–6500K`), `50Hz/60Hz` Anti-Flicker ve **Açılışta 1080p@60fps + 50Hz** güvenli başlatma seçeneği.
   - **Sürücü Ayarları / UVC Sıfırla:** Windows DirectShow sürücü penceresini açar veya UVC değerlerini sıfırlar.
 - **Sanal Demo Simülasyonu:** Demo modunda `C104` kısa devresini (~84 °C) açıp kapatarak onarım öncesi/sonrası testi yapmanızı sağlar.
@@ -186,7 +188,53 @@ TBK R-2201 analiz mantığıyla kısa devre sırasındaki ani ısı sıçramalar
 
 ---
 
-## 7. Pratik Arıza Teşhis İş Akışları
+## 7. ComponentLens — SMD Parça Tanıma ve Envanter Köprüsü (`L`)
+
+**ComponentLens**, 4K/FHD mikroskop görüntüsü üzerinden SMD komponentleri ve direnç/kondansatör değerlerini **yerel öncelikli (offline-first)** olarak okuyup teknik kartını gösteren, mevcut termal kamera verisiyle birleştiren ve harici envanter programlarıyla REST API / JSON üzerinden konuşabilen entegre analiz modülüdür.
+
+### Temel Yetenekler
+- **Çoklu Görüntü Ön İşleme & Hafif ONNX OCR:** `Space` ile tetiklendiğinde ardışık **4 kare** yakalayıp Laplacian keskinlik skoru en yüksek kareyi seçer; lazer kazımalı silik yazıları okumak için **Gri Tonlama + CLAHE + Unsharp Mask**, **Morphological Top-Hat** ve ters polarite filtrelerini uygular. `rapidocr-onnxruntime` motoru Intel N100 işlemcide düşük RAM tüketimiyle çalışır ve eşleşme bulunamazsa `0° / 90° / 180° / 270°` otomatik rotasyon dener.
+- **Saf Mantık Pasif Çözücüler:**
+  - **SMD Direnç:** `0`/`000` (Jumper), R/K/M notasyonu (`4R7` → `4.7 Ω`, `R010` → `10 mΩ`, `4K7` → `4.7 kΩ`), 3/4 haneli kodlar (`103` → `10 kΩ`, `1002` → `10 kΩ %1`) ve tam **1152 kodlu EIA-96** tablosu (`01C` → `10 kΩ ±1%`).
+  - **SMD Kapasitör & İndüktör:** 3 haneli pF/nF/µF (`104` → `100 nF`), tantal (`106A` → `10 µF / 10V`), elektrolitik (`100u/16V`) ve indüktör (`4R7` → `4.7 µH`).
+  - **Renk Bantlı Direnç Okuyucu (`Renk Bantlı` modu):** CIE-LAB + HSV renk maskelemesiyle 4 ve 5 bantlı eksenel dirençleri otomatik yön tayiniyle çözer.
+  - **OCR Karakter Karışıklık Düzeltici:** Silik baskılarda `0↔O`, `1↔I↔L`, `5↔S`, `8↔B`, `2↔Z` varyasyonlarını SQLite veritabanında otomatik tarar.
+- **Offline SQLite Veritabanı (`data/components.db`):** Başlangıçta **532+ yaygın SMD/IC kodu** (`Elektro` kataloğu ile birleştirilmiş `J3Y`, `Y1`, `2TY`, `A7`, `S8`, `AMS1117-3.3`, `CH340G` vb.) ve **1152 EIA-96** koduyla otomatik kurulur. `A7` gibi aynı kodun farklı kılıflarda (`SOT-23` BAV99 / `SOD-323` BAV19WS) bulunduğu durumlarda açılır listeden kılıf seçimi sunar.
+- **Metrik Kılıf Tahmini & Termal Füzyon:** Aktif cetvel kalibrasyonu (`px/mm`) kullanılarak parçanın yaklaşık milimetrik boyutu (`2.9×1.6 mm → SOT-23`) tahmin edilir; P2 Pro termal haritasından ROI içindeki sıcaklık (95. persentil) çekilerek parçanın `Tj_max` limitine göre **`NORMAL` / `Yüksek Sıcaklık` / `AŞIRI ISINMA`** rozeti gösterilir.
+- **Vektörel Pinout Şeması:** `SOT-23`, `SOT-223`, `TO-252`, `SOT-23-5/6`, `SOIC-8` ve 2 bacaklı diyot/pasif kılıflar için Pin-1 işareti ve katot çizgili vektörel pin diyagramı çizer.
+- **OpenCode / AI Vision Fallback & Kendi Kendini Büyüten DB:** Yerel okuma yetersiz kalırsa **`AI ile Yorumla (OpenCode)`** butonu görüntüyü seçili AI profiline gönderir. Sağ paneldeki **`AI`** sekmesinde veya ComponentLens altındaki **`AI & API Ayarları`** penceresinde 4 tek-tık hazır profil bulunur: **`OpenCode`**, **`Gemini API`** (tek API anahtarıyla bulut), **`Ollama (Offline)`** (`qwen2.5vl:3b` ile tamamen internetsiz) ve **`LM Studio`**. İster AI sonucunu ister **hiç AI kullanmadan** kendi belirlediğiniz bir çipi **`DB'ye Öğret`** butonuna basarak (canlı pinout şeması önizlemeli form üzerinden) yerel SQLite veritabanına kalıcı olarak kaydedebilirsiniz.
+
+### Tek Elle Kullanım Akışı
+1. **`L`** tuşuna (veya üst bardaki **`Komponent (L)`** butonuna) basın → Mikroskop akışı üzerinde sürüklenebilir/boyutlandırılabilir **ROI hedef çerçevesi** ve sağ **ComponentLens Bilgi Kartı** açılır.
+2. Parçayı kutunun içine alın (fare tekerleğiyle zoom, sağ tık sürükle ile kaydırma; parlayan lazer yazılar için paneldeki **`OCR Işık`** butonunu açabilirsiniz).
+3. **`Space`** → Görüntüyü dondurur ve ham tam çözünürlüklü kareden kırpıp analiz eder *(tekrar `Space` canlı akışa döner)*.
+4. **`R`** → Ters duran yazılar için ROI'yi `90°` döndürüp yeniden analiz eder *(zoom sıfırlamak için `Shift + R`)*.
+5. Gerekirse kod kutusuna manuel kod yazıp **`Enter`** veya **`Ara`**'ya basın; çıkan teknik kartta **`Rapor Notuna Ekle`** (F12 PDF raporuna aktarır) veya **`S`** (**`Kartı Kaydet`** — PNG + JSON + `scan_history` kaydı) kullanın.
+6. **`Esc`** (veya tekrar **`L`**) → Önceki ThermalScope moduna ve Kiosk panel durumuna geri döner.
+
+### Elektro Canlı Stok & Yerel REST API Köprüsü
+ThermalScope, aynı bilgisayarda (veya ağda) çalışan **Elektro Envanter** programının Wi-Fi/HTTP sunucusuyla (`http://127.0.0.1:8765`) çift yönlü çalışır *(çakışmayı önlemek için ThermalScope'un kendi yerel API portu varsayılan **`8766`** olarak ayarlıdır)*:
+
+- **Otomatik Canlı Stok & Raf Sorgusu:** `Space` veya `Ara` ile bir parça tanındığında `Elektro` `/api/stock/search` üzerinden hem ana parça hem muadilleri otomatik sorgulanır; sağ panelde **stok adedi ve raf konumu** (`12 ADET | Raf: B-14`) gösterilir *(Elektro kapalıysa hata vermez, offline devam eder)*.
+- **Tek Tıkla Stok Güncelleme & Yeni Kayıt:**
+  - **`-1 Düş` / `+1 Ekle`:** Tamirde kullanılan parçayı Elektro'nun `/api/stock/adjust` ucu üzerinden stok ve hareket geçmişine atomik olarak işler.
+  - **`Elektro'ya Ekle`:** Elektro'da hiç bulunmayan bir parçayı `/api/stock/quick_add` ile yeni stok kartı olarak kaydeder.
+- **ThermalScope Yerel API (`http://127.0.0.1:8766`):**
+
+| Uç Nokta | Yöntem | Açıklama |
+|---|---|---|
+| `/api/v1/health` | `GET` | Servis, OCR durumu ve SQLite istatistikleri |
+| `/api/v1/component/lookup?code=A7&package=SOT-23` | `GET` | SQLite eşleşmeleri + pasif çözücü + EIA-96 JSON yanıtı |
+| `/api/v1/component/last` | `GET` | En son okunan komponentin tam JSON çıktısı |
+| `/api/v1/component/history?limit=20` | `GET` | Kaydedilmiş tarama geçmişi listesi |
+| `/api/v1/events` | `GET` | Gerçek zamanlı tarama bildirimleri için SSE (`text/event-stream`) akışı |
+| `/api/v1/component/event` | `POST` | Harici envanter programından stok/raf bilgisini sağ panele iletme köprüsü |
+
+> **Ayarlar (Sağ Panel `AI` Sekmesi veya `AI & API Ayarları` Butonu):** Tüm ayarlar arayüzden kaydedilir (`config.json → component_lens` içine otomatik yazılır): `vision_backend` (`"opencode"` / `"openai_compat"`), `vision_base_url`, `vision_provider_id`, `vision_model`, `api_port` (`8766`), `burst_frame_count` ve Elektro sunucu URL'si (`inventory_endpoint_url`: `http://127.0.0.1:8765`). **`Elektro Bağlantı Testi`** butonuyla bağlantıyı anında doğrulayabilirsiniz.
+
+---
+
+## 8. Pratik Arıza Teşhis İş Akışları
 
 ### Senaryo A — Kısa Devreli Kondansatör / Entegre Bulma (DC Voltaj Enjeksiyonu)
 1. **`F5 Bindirme`** moduna geçin; **`Alt + Sol Sürükle`** / **`Alt + Tekerlek`** ile termal katmanı mikroskop görüntüsüyle hizalayın.
@@ -203,9 +251,14 @@ TBK R-2201 analiz mantığıyla kısa devre sırasındaki ani ısı sıçramalar
 1. Tamir öncesi **`Öncesi`**, arızalı parça değişip test geçtikten sonra **`Sonrası`** butonuna basın.
 2. **`F12`** ile rapor penceresini açın; gerekiyorsa açılır geçmişten cihaz/arıza/işlem seçin, **"Isınma Grafiğini Rapora Ekle"** kutusunu kontrol edin ve **PDF Oluştur ve Kaydet**'e tıklayın.
 
+### Senaryo D — Isınan / Şüpheli SMD Parçayı Tanıma ve PDF Rapora Ekleme (`L` + `Space`)
+1. Termal modda aşırı ısındığını gördüğünüz SMD komponenti odaklayın ve **`L`** ile **ComponentLens** moduna geçin.
+2. Parçayı ROI kutusuna ortalayın (gerekirse **`OCR Işık`** açın) ve **`Space`** tuşuna basın → Kod çözülür, kılıf/pinout/muadiller ve parçanın `Tj_max` sıcaklık değerlendirmesi sağ kartta görünür.
+3. Sonucu **`Rapor Notuna Ekle`** butonuna basarak hafızaya alın ve **`S`** ile tarama kartını arşivleyin; **`Esc`** ile çıkıp **`F12`** açtığınızda parça özeti **Teknisyen Notu** alanına otomatik doldurulur.
+
 ---
 
-## 8. Masaüstü Sistem Tepsisi ve Kiosk Modu
+## 9. Masaüstü Sistem Tepsisi ve Kiosk Modu
 
 ### Masaüstü Sistem Tepsisi
 - Pencere sağ üst `X` tuşuyla kapatıldığında program tamamen kapanmaz; kameraları serbest bırakıp (sıfır USB/GPU yükü) **sağ alt sistem tepsisine** gizlenir.
@@ -219,7 +272,7 @@ TBK R-2201 analiz mantığıyla kısa devre sırasındaki ani ısı sıçramalar
 
 ---
 
-## 9. Tam Klavye Kısayolları ve Fare Hareketleri
+## 10. Tam Klavye Kısayolları ve Fare Hareketleri
 
 ### Klavye Kısayolları
 | Tuş | İşlev |
@@ -236,13 +289,16 @@ TBK R-2201 analiz mantığıyla kısa devre sırasındaki ani ısı sıçramalar
 | `F10` | Milimetrik referans ızgarayı (`0.5/1.0 mm`) aç/kapat |
 | `F11` | Tam ekran aç/kapat (Masaüstü modunda) |
 | `F12` | PDF Müşteri Tamir Raporu penceresini aç |
-| `Space` | Canlı görüntüyü dondur / devam et |
+| `L` | ComponentLens (SMD Parça Tanıma) modunu aç/kapat |
+| `Space` | Canlı görüntüyü dondur / devam et *(ComponentLens modunda: ROI tara / devam et)* |
 | `C` | Merkez hedefleme artısını aç/kapat |
 | `P` | Tepe Tut (Peak Hold) modunu aç/kapat |
 | `G` | Canlı Sıcaklık–Zaman grafiğini aç/kapat |
 | `M` | Grafiğe olay işareti (`Voltaj`) ekle |
-| `S` | Anlık PNG ekran görüntüsü kaydet |
-| `R` | Dijital zoom ve pan konumunu sıfırla (`1.0x`) |
+| `S` | Anlık PNG ekran görüntüsü kaydet *(ComponentLens modunda: PNG + JSON parça kartı kaydet)* |
+| `R` | Dijital zoom ve pan konumunu sıfırla (`1.0x`) *(ComponentLens modunda: ROI'yi 90° döndür)* |
+| `Shift + R` | Tüm modlarda dijital zoom ve pan konumunu sıfırla (`1.0x`) |
+| `Esc` | ComponentLens modundan çık ve önceki görünüme dön |
 | `-` / `+` (`=`) | Termal bindirme opaklığını `%5` azalt / artır |
 | `H` veya `?` | Klavye kısayolları yardımı |
 | `Ctrl + Shift + Alt + X` | Kiosk bakım çıkışı (masaüstüne dön) |
@@ -257,14 +313,17 @@ TBK R-2201 analiz mantığıyla kısa devre sırasındaki ani ısı sıçramalar
 | `Alt + Sol Sürükle` | Termal katmanı mikroskop üzerinde canlı kaydırarak hizala (X/Y) |
 | `Alt + Fare Tekerleği` | Termal katman ölçeğini canlı ayarla |
 | `PiP İçi Sürükle / Sağ Alt Köşe` | PiP termal penceresini taşı / boyutlandır |
+| `ComponentLens ROI İçi / Sağ Alt Köşe` | ComponentLens hedef çerçevesini taşı / boyutlandır |
 
 ---
 
-## 10. Klasör Yapısı ve Sorun Giderme
+## 11. Klasör Yapısı ve Sorun Giderme
 
 ### Dosya ve Klasör Yapısı
-- `config.json` — Kamera seçimleri, termal ayarlar, hizalama/cetvel profilleri ve rapor geçmişi
-- `captures/` — Anlık `.png` ekran görüntüleri ve `.mp4` video kayıtları
+- `config.json` — Kamera seçimleri, termal ayarlar, hizalama/cetvel profilleri, ComponentLens ve rapor geçmişi
+- `data/components.db` — ComponentLens offline SQLite veritabanı (`smd_markings`, `eia96_codes`, `scan_history`)
+- `data/init_components_db.py` — SQLite veritabanını sıfırdan oluşturan / örnek SMD verilerini yükleyen yardımcı betik
+- `captures/` — Anlık `.png` ekran görüntüleri ve `.mp4` video kayıtları (`captures/component_scans/` altında parça kartları)
 - `reports/` — Tarih ve iş emri numarasına göre klasörlenmiş PDF raporları, Öncesi/Sonrası görselleri ve CSV sıcaklık verileri
 - `start_desktop.bat`, `start_kiosk.bat`, `start_kiosk_demo.bat` — Hızlı başlatıcılar
 - `install_kiosk.bat`, `uninstall_kiosk.bat`, `install_kiosk.ps1` — Kiosk başlangıç kurulumu/kaldırma
@@ -275,3 +334,4 @@ TBK R-2201 analiz mantığıyla kısa devre sırasındaki ani ısı sıçramalar
 - **`install_kiosk.ps1` çalıştırma izni hatası veriyor:** Doğrudan **`install_kiosk.bat`** dosyasına çift tıklayın; `.bat` dosyası PowerShell ExecutionPolicy kısıtlamasını otomatik aşar.
 - **4K mikroskop açılışta görüntü kesiliyor veya siyah ekran oluyor:** `Kamera` sekmesinde **`Açılışta 1080p@60fps + 50Hz`** kutusunu işaretli bırakın ve yalnızca ihtiyaç duyduğunuzda `4K` çözünürlüğe geçin.
 - **Termal katman kaymış görünüyor:** `F5 Bindirme` modunda `Alt + Sol Sürükle` ve `Alt + Tekerlek` ile görüntüyü hizaladıktan sonra **`Hizalama → Kalibrasyonu Kaydet`** butonuna basın (sıfırlamak için **Varsayılana Sıfırla**).
+- **Lazer kazımalı SMD yazısı okunamıyor:** ComponentLens panelinde **`OCR Işık`** butonunu açarak parlamayı azaltın, **`R`** ile ROI'yi 90° döndürüp tekrar **`Space`** basın veya **`AI ile Yorumla (OpenCode)`** butonunu kullanın (OpenCode sunucusu bağlantısını **`AI` sekmesi** veya **`AI & API Ayarları → Bağlantıyı Test Et`** üzerinden doğrulayabilirsiniz).

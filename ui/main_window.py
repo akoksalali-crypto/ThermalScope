@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
 import os
 import subprocess
 import sys
 import time
-from typing import Optional
+from typing import Any, Optional
 
+import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -37,11 +39,33 @@ from core.camera_discovery import (
 )
 from core.calibration import MetricRuler
 from core.capture_threads import MicroscopeThread, ThermalThread
-from core.compositor import CompositeMeta, CompositeState, CompositorThread, DisplayMode
-from core.config_manager import AlignmentProfile, ConfigManager, ReportDefaults, RulerProfile
+from core.compositor import (
+    CompositeMeta,
+    CompositeState,
+    CompositorEngine,
+    CompositorThread,
+    DisplayMode,
+    _apply_flip,
+    _apply_rotate,
+)
+from core.config_manager import (
+    AlignmentProfile,
+    ComponentLensConfig,
+    ConfigManager,
+    ReportDefaults,
+    RulerProfile,
+)
 from core.media_recorder import VideoWriterThread, save_screenshot_png
 from core.thermal_parser import PALETTE_NAMES
+from services.component_lens_service import ComponentAnalysisResult, ComponentLensService
+from services.elektro_client import ElektroClient
+from services.local_api_server import LocalComponentApiServer
+from services.vision_client import VisionClient
+from ui.component_learn_dialog import ComponentLearnDialog
+from ui.component_lens_panel import ComponentLensPanel
+from ui.component_lens_settings_dialog import ComponentLensSettingsDialog
 from ui.control_panel import ControlPanel
+from ui.elektro_quick_add_dialog import ElektroQuickAddDialog
 from ui.report_dialog import RepairReportDialog
 from ui.thermal_curve_widget import ThermalCurvePanel
 from ui.viewport_widget import InteractionTool, ViewportWidget
@@ -50,10 +74,98 @@ from utils.system_power import prevent_display_sleep, run_system_power_command
 from utils.win_tray import WinTrayController, is_autostart_enabled, set_autostart
 
 
+class _ComponentAnalysisWorker(QThread):
+    """Background worker for OCR / passive decoding / 9router Vision analysis."""
+
+    finished_result = Signal(object, object)  # (ComponentAnalysisResult, raw_roi_bgr)
+
+    def __init__(
+        self,
+        service: ComponentLensService,
+        roi_bgr: Optional[np.ndarray],
+        mode: str = "AUTO",
+        rotation_deg: int = 0,
+        auto_rotate: bool = True,
+        px_per_mm: Optional[float] = None,
+        measured_temp_c: Optional[float] = None,
+        manual_code: str = "",
+        burst_frames: Optional[list[np.ndarray]] = None,
+        use_ai_vision: bool = False,
+        context_hint: str = "",
+        verified_code: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.service = service
+        self.roi_bgr = roi_bgr
+        self.mode = mode
+        self.rotation_deg = rotation_deg
+        self.auto_rotate = auto_rotate
+        self.px_per_mm = px_per_mm
+        self.measured_temp_c = measured_temp_c
+        self.manual_code = manual_code
+        self.burst_frames = burst_frames
+        self.use_ai_vision = use_ai_vision
+        self.context_hint = context_hint
+        self.verified_code = verified_code
+
+    def run(self) -> None:
+        if self.use_ai_vision and (self.roi_bgr is not None or bool(self.verified_code)):
+            res = self.service.analyze_with_ai_vision(
+                self.roi_bgr,
+                context_hint=self.context_hint,
+                measured_temp_c=self.measured_temp_c,
+                px_per_mm=self.px_per_mm,
+                rotation_deg=self.rotation_deg,
+                verified_code=self.verified_code,
+            )
+        else:
+            res = self.service.analyze_roi(
+                self.roi_bgr,
+                mode=self.mode,
+                rotation_deg=self.rotation_deg,
+                auto_rotate=self.auto_rotate,
+                px_per_mm=self.px_per_mm,
+                measured_temp_c=self.measured_temp_c,
+                manual_code=self.manual_code,
+                burst_frames=self.burst_frames,
+            )
+        self.finished_result.emit(res, self.roi_bgr)
+
+
+class _ElektroSearchWorker(QThread):
+    """Non-blocking background query against Elektro's live HTTP stock server."""
+
+    finished_search = Signal(dict)
+
+    def __init__(
+        self,
+        base_url: str,
+        part_number: str,
+        marking_code: str = "",
+        equivalents: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.base_url = base_url
+        self.part_number = part_number
+        self.marking_code = marking_code
+        self.equivalents = equivalents
+
+    def run(self) -> None:
+        res = ElektroClient(base_url=self.base_url, timeout_sec=2.0).search_component(
+            part_number=self.part_number,
+            marking_code=self.marking_code,
+            equivalents=self.equivalents,
+        )
+        self.finished_search.emit(res)
+
+
 class MainWindow(QMainWindow):
     """Main ThermalScope window integrating threads, viewport, shortcuts, and Win32 tray."""
 
     _tray_action_signal = Signal(str)
+    _external_inventory_event_signal = Signal(dict)
 
     def __init__(
         self,
@@ -92,6 +204,33 @@ class MainWindow(QMainWindow):
         self._after_snapshot: Optional[tuple[np.ndarray, Optional[float], str]] = None
         self._video_writer: Optional[VideoWriterThread] = None
 
+        # ComponentLens state & decoupled services
+        self._component_lens_active = False
+        self._component_rot_deg = 0
+        self._component_report_notes: list[str] = []
+        self._last_component_roi_bgr: Optional[np.ndarray] = None
+        self._last_component_result: Optional[ComponentAnalysisResult] = None
+        self._component_worker: Optional[_ComponentAnalysisWorker] = None
+        self._elektro_worker: Optional[_ElektroSearchWorker] = None
+        self._prev_display_mode: Optional[DisplayMode] = None
+        self._prev_panel_visible: Optional[bool] = None
+        self._prev_frozen: bool = False
+        self._prev_uvc_snapshot: Optional[dict[str, Any]] = None
+        self._ocr_uvc_active = False
+
+        cl_cfg = self.cfg.component_lens
+        self.component_service = ComponentLensService(
+            vision_client=self._build_vision_client(cl_cfg)
+        )
+        self._external_inventory_event_signal.connect(self._on_external_inventory_event)
+        self.component_api_server = LocalComponentApiServer(
+            service=self.component_service,
+            host=cl_cfg.api_host,
+            port=cl_cfg.api_port,
+            on_external_event=self._external_inventory_event_signal.emit,
+        )
+        api_running = self.component_api_server.start() if cl_cfg.api_enabled else False
+
         # State shared with CompositorThread
         self._state = CompositeState()
         self._sync_state_from_config()
@@ -102,6 +241,8 @@ class MainWindow(QMainWindow):
         self.compositor_thread = CompositorThread(self.micro_thread, self.thermal_thread, self)
 
         self._build_ui()
+        self.component_lens_panel.set_api_url(self.component_api_server.base_url(), api_running)
+        self.component_lens_panel.set_ai_backend_label(cl_cfg.vision_backend)
         self._bind_shortcuts()
         self._connect_signals()
 
@@ -267,6 +408,12 @@ class MainWindow(QMainWindow):
         self.split_ref_btn.clicked.connect(self._capture_split_freeze_ref)
         tlay.addWidget(self.split_ref_btn)
 
+        self.component_lens_btn = QPushButton("Komponent (L)")
+        self.component_lens_btn.setCheckable(True)
+        self.component_lens_btn.setToolTip("ComponentLens SMD Parça Tanıma Modu (L)")
+        self.component_lens_btn.clicked.connect(self.set_component_lens_mode)
+        tlay.addWidget(self.component_lens_btn)
+
         tlay.addStretch(1)
 
         self.freeze_btn = QPushButton("Dondur")
@@ -350,6 +497,8 @@ class MainWindow(QMainWindow):
         self.curve_btn.setChecked(curve_vis)
 
         self.control_panel = ControlPanel()
+        self.component_lens_panel = ComponentLensPanel()
+        self.component_lens_panel.setVisible(False)
         self.kiosk_edge_toggle_btn: Optional[QPushButton] = None
 
         left_vbox = QVBoxLayout()
@@ -373,6 +522,7 @@ class MainWindow(QMainWindow):
             body_hbox.addWidget(self.kiosk_edge_toggle_btn, 0)
 
         body_hbox.addWidget(self.control_panel, 0)
+        body_hbox.addWidget(self.component_lens_panel, 0)
         main_vbox.addLayout(body_hbox, 1)
 
         if self._kiosk_mode:
@@ -442,13 +592,15 @@ class MainWindow(QMainWindow):
             sc.activated.connect(fn)
 
         for key, fn in [
-            ("Space", self.toggle_freeze),
+            ("Space", self._handle_space_shortcut),
+            ("L", self.toggle_component_lens_mode),
             ("C", self._toggle_reticle),
             ("P", self._toggle_peak_hold),
             ("G", self._toggle_curve_panel),
             ("M", self._add_curve_marker),
-            ("S", self.capture_screenshot),
-            ("R", self.reset_zoom_pan),
+            ("S", self._handle_s_shortcut),
+            ("R", self._handle_r_shortcut),
+            ("Shift+R", self.reset_zoom_pan),
             ("-", lambda: self._step_opacity(-5)),
             ("+", lambda: self._step_opacity(5)),
             ("=", lambda: self._step_opacity(5)),
@@ -458,6 +610,10 @@ class MainWindow(QMainWindow):
             sc = QShortcut(QKeySequence(key), self)
             sc.setContext(Qt.ShortcutContext.WindowShortcut)
             sc.activated.connect(lambda f=fn: (not self._is_text_input_focused()) and f())
+
+        esc_sc = QShortcut(QKeySequence("Escape"), self)
+        esc_sc.setContext(Qt.ShortcutContext.WindowShortcut)
+        esc_sc.activated.connect(self._handle_escape_shortcut)
 
         if self._kiosk_mode:
             exit_sc = QShortcut(QKeySequence("Ctrl+Shift+Alt+X"), self)
@@ -541,6 +697,7 @@ class MainWindow(QMainWindow):
         cp.record_toggled.connect(self._toggle_recording)
         cp.report_dialog_requested.connect(self.open_report_dialog)
         cp.open_captures_folder_requested.connect(self._open_captures_folder)
+        cp.component_lens_settings_saved.connect(self._apply_component_lens_config)
 
         # Threads -> UI
         self.micro_thread.status_changed.connect(self._on_micro_status)
@@ -548,6 +705,23 @@ class MainWindow(QMainWindow):
         self.thermal_thread.status_changed.connect(self._on_thermal_status)
         self.thermal_thread.device_rebound.connect(self._on_thermal_device_rebound)
         self.compositor_thread.frame_composed.connect(self._on_frame_composed)
+
+        # ComponentLens Panel
+        clp = self.component_lens_panel
+        clp.scan_requested.connect(self._scan_component_roi)
+        clp.rotate_requested.connect(self._rotate_component_roi)
+        clp.manual_lookup_requested.connect(self._manual_component_lookup)
+        clp.ai_vision_requested.connect(self._analyze_component_with_ai)
+        clp.learn_requested.connect(self._learn_component_to_db)
+        clp.save_card_requested.connect(self._save_component_card)
+        clp.add_to_report_requested.connect(self._add_component_to_report)
+        clp.inventory_lookup_requested.connect(self._lookup_component_inventory)
+        clp.elektro_adjust_requested.connect(self._adjust_elektro_stock)
+        clp.elektro_quick_add_requested.connect(self._quick_add_to_elektro)
+        clp.match_combo.currentIndexChanged.connect(lambda _idx: self._query_elektro_for_current())
+        clp.uvc_ocr_preset_toggled.connect(self._toggle_component_ocr_uvc)
+        clp.settings_requested.connect(self.open_component_lens_settings)
+        clp.close_requested.connect(lambda: self.set_component_lens_mode(False))
 
     def _refresh_cameras(self, initial: bool = False) -> None:
         include_demo = not self._kiosk_mode or self._demo_forced
@@ -731,6 +905,13 @@ class MainWindow(QMainWindow):
             self.micro_thread.set_sleeping(True)
             self.thermal_thread.set_sleeping(True)
             return
+        if self._component_lens_active:
+            self.micro_thread.set_sleeping(False)
+            keep_th = bool(self.cfg.component_lens.keep_thermal_active) or (
+                not self.cfg.camera.auto_power_by_mode
+            )
+            self.thermal_thread.set_sleeping(not keep_th)
+            return
         if self.cfg.camera.auto_power_by_mode:
             mode = self._state.display_mode
             self.micro_thread.set_sleeping(mode == DisplayMode.THERMAL_ONLY)
@@ -894,7 +1075,12 @@ class MainWindow(QMainWindow):
             self.showFullScreen()
 
     def _toggle_side_panel(self, hidden: bool) -> None:
-        self.control_panel.setVisible(not hidden)
+        if self._component_lens_active:
+            self.component_lens_panel.setVisible(not hidden)
+            self.control_panel.setVisible(False)
+        else:
+            self.control_panel.setVisible(not hidden)
+            self.component_lens_panel.setVisible(False)
         self.toggle_panel_btn.setText("Panel" if hidden else "Panel")
         if self.kiosk_edge_toggle_btn is not None:
             self.kiosk_edge_toggle_btn.setText(
@@ -1494,6 +1680,9 @@ class MainWindow(QMainWindow):
             "• <b>F12</b>: PDF Müşteri Tamir Raporu<br><br>"
             "<b>Diğer İşlemler</b><br>"
             "• <b>Space</b>: Görüntüyü dondur / devam et<br>"
+            "• <b>L</b>: ComponentLens SMD Parça Tanıma modunu aç/kapat<br>"
+            "• <b>Space / R / S / Esc</b> (ComponentLens'te): ROI Tara / 90° Döndür / Kart Kaydet / Çık<br>"
+            "• <b>Shift + R</b>: Her modda Zoom / Pan sıfırla (1.0x)<br>"
             "• <b>C</b>: Merkez hedefleme artısını aç / kapat<br>"
             "• <b>P</b>: Tepe Tut (Peak Hold) aç / kapat<br>"
             "• <b>Ctrl + Sol Tık / Sağ Tık</b>: Hedef artısını kilitle / merkeze sıfırla<br>"
@@ -1535,6 +1724,7 @@ class MainWindow(QMainWindow):
             on_defaults_updated=_save_defaults,
             thermal_curve_provider=_curve_provider,
             on_history_updated=_save_history,
+            initial_notes="\n".join(self._component_report_notes),
             parent=self,
         )
         dlg.exec()
@@ -1634,6 +1824,11 @@ class MainWindow(QMainWindow):
 
     def _shutdown_threads(self) -> None:
         self._stop_recording()
+        if self._component_worker is not None and self._component_worker.isRunning():
+            self._component_worker.wait(1500)
+        if self._elektro_worker is not None and self._elektro_worker.isRunning():
+            self._elektro_worker.wait(1000)
+        self.component_api_server.stop()
         self.cfg_mgr.save()
         self.compositor_thread.stop()
         self.micro_thread.stop()
@@ -1642,6 +1837,529 @@ class MainWindow(QMainWindow):
             self.tray.stop()
         if self._kiosk_mode:
             prevent_display_sleep(False)
+
+    # ---- ComponentLens Mode & Workflows ----
+    def toggle_component_lens_mode(self) -> None:
+        self.set_component_lens_mode(not self._component_lens_active)
+
+    def set_component_lens_mode(self, active: bool) -> None:
+        flag = bool(active)
+        if flag == self._component_lens_active:
+            return
+        self._component_lens_active = flag
+        self.component_lens_btn.blockSignals(True)
+        self.component_lens_btn.setChecked(flag)
+        self.component_lens_btn.blockSignals(False)
+
+        if flag:
+            self._prev_display_mode = self._state.display_mode
+            self._prev_panel_visible = not self.control_panel.isHidden()
+            self._prev_frozen = self._frozen
+            self._component_rot_deg = 0
+            self.viewport.set_component_rotation_deg(0)
+
+            rw = max(0.10, min(0.85, float(self.cfg.component_lens.roi_width_ratio)))
+            rh = max(0.10, min(0.85, float(self.cfg.component_lens.roi_height_ratio)))
+            self.viewport.set_component_roi_norm((0.5 - rw * 0.5, 0.5 - rh * 0.5, 0.5 + rw * 0.5, 0.5 + rh * 0.5))
+            self.viewport.set_component_lens_active(True)
+
+            # Switch viewport to clean Microscope-only optical stream (without overwriting config display_mode)
+            self._state.display_mode = DisplayMode.MICROSCOPE_ONLY
+            for m, btn in self.top_mode_btns.items():
+                btn.setChecked(m == DisplayMode.MICROSCOPE_ONLY)
+            self._apply_camera_power_states()
+            self._push_state_to_compositor()
+
+            self.control_panel.setVisible(False)
+            self.component_lens_panel.setVisible(True)
+            self.toggle_panel_btn.blockSignals(True)
+            self.toggle_panel_btn.setChecked(False)
+            self.toggle_panel_btn.blockSignals(False)
+            if self.cfg.component_lens.auto_uvc_ocr_preset:
+                self.component_lens_panel.ocr_light_btn.setChecked(True)
+            self.viewport.show_toast("ComponentLens Aktif — Space: Tara | R: 90° | Esc: Çık")
+        else:
+            if self._ocr_uvc_active:
+                self.component_lens_panel.ocr_light_btn.setChecked(False)
+            self.viewport.set_component_lens_active(False)
+            self.component_lens_panel.setVisible(False)
+
+            if self._frozen and not self._prev_frozen:
+                self.freeze_btn.setChecked(False)
+            if self._prev_display_mode is not None:
+                self.set_display_mode(self._prev_display_mode)
+            restore_vis = self._prev_panel_visible if self._prev_panel_visible is not None else (not self._kiosk_mode)
+            self.control_panel.setVisible(restore_vis)
+            self.toggle_panel_btn.blockSignals(True)
+            self.toggle_panel_btn.setChecked(not restore_vis)
+            self.toggle_panel_btn.blockSignals(False)
+            self._apply_camera_power_states()
+            self.viewport.show_toast("ComponentLens modundan çıkıldı")
+
+    def _handle_space_shortcut(self) -> None:
+        if self._component_lens_active:
+            if self._frozen:
+                self.freeze_btn.setChecked(False)
+                self.viewport.show_toast("Canlı akışa devam edildi")
+            else:
+                self._scan_component_roi()
+            return
+        self.toggle_freeze()
+
+    def _handle_r_shortcut(self) -> None:
+        if self._component_lens_active:
+            self._rotate_component_roi()
+            return
+        self.reset_zoom_pan()
+
+    def _handle_s_shortcut(self) -> None:
+        if self._component_lens_active:
+            self._save_component_card()
+            return
+        self.capture_screenshot()
+
+    def _handle_escape_shortcut(self) -> None:
+        if self._component_lens_active:
+            self.set_component_lens_mode(False)
+
+    def _rotate_component_roi(self) -> None:
+        self._component_rot_deg = (self._component_rot_deg + 90) % 360
+        self.viewport.set_component_rotation_deg(self._component_rot_deg)
+        self.viewport.show_toast(f"ROI Açısı: {self._component_rot_deg}°")
+        if self._last_component_roi_bgr is not None:
+            self._start_component_worker(
+                roi_bgr=self._last_component_roi_bgr,
+                burst_frames=None,
+                measured_temp_c=self._last_component_result.measured_temp_c if self._last_component_result else None,
+            )
+
+    def _capture_component_roi_bundle(
+        self,
+        burst_count: int = 4,
+    ) -> tuple[Optional[np.ndarray], list[np.ndarray], Optional[float], Optional[float]]:
+        """Extract raw full-res microscope ROI crops matching viewport ROI + zoom/pan."""
+        meta = self.compositor_thread.get_latest_meta()
+        canvas_w = meta.canvas_w if meta is not None else max(320, self.viewport.width())
+        canvas_h = meta.canvas_h if meta is not None else max(240, self.viewport.height())
+        rx0, ry0, rx1, ry1 = self.viewport.get_component_roi_norm()
+
+        def _extract_single(raw_frame: np.ndarray) -> Optional[np.ndarray]:
+            f = _apply_flip(raw_frame, self._state.micro_flip_h, self._state.micro_flip_v)
+            f = _apply_rotate(f, self._state.micro_rotation)
+            src_h, src_w = f.shape[:2]
+            _, (cx0, cy0, cw, ch), (dx0, dy0, dw, dh) = CompositorEngine._crop_and_resize_microscope(
+                f,
+                self._state.digital_zoom,
+                self._state.pan_norm_x,
+                self._state.pan_norm_y,
+                canvas_w,
+                canvas_h,
+                self._state.micro_aspect_mode,
+            )
+            # Map canvas-normalized ROI to displayed image rect, then to raw source pixels
+            px0 = rx0 * canvas_w
+            py0 = ry0 * canvas_h
+            px1 = rx1 * canvas_w
+            py1 = ry1 * canvas_h
+            u0 = max(0.0, min(1.0, (px0 - dx0) / float(max(1, dw))))
+            v0 = max(0.0, min(1.0, (py0 - dy0) / float(max(1, dh))))
+            u1 = max(0.0, min(1.0, (px1 - dx0) / float(max(1, dw))))
+            v1 = max(0.0, min(1.0, (py1 - dy0) / float(max(1, dh))))
+            sx0 = max(0, min(src_w - 2, int(round(cx0 + u0 * cw))))
+            sy0 = max(0, min(src_h - 2, int(round(cy0 + v0 * ch))))
+            sx1 = max(sx0 + 2, min(src_w, int(round(cx0 + u1 * cw))))
+            sy1 = max(sy0 + 2, min(src_h, int(round(cy0 + v1 * ch))))
+            return f[sy0:sy1, sx0:sx1].copy()
+
+        crops: list[np.ndarray] = []
+        raw_w = 1920
+        count = max(1, min(6, int(burst_count)))
+        for i in range(count):
+            frame, _, _ = self.micro_thread.get_latest_frame()
+            if frame is not None and frame.size > 0:
+                raw_w = frame.shape[1]
+                c = _extract_single(frame)
+                if c is not None and c.size > 0:
+                    crops.append(c)
+            if i + 1 < count:
+                time.sleep(0.025)
+
+        if not crops and meta is not None and meta.composed_bgr is not None:
+            ch, cw = meta.composed_bgr.shape[:2]
+            x0, y0 = int(rx0 * cw), int(ry0 * ch)
+            x1, y1 = max(x0 + 2, int(rx1 * cw)), max(y0 + 2, int(ry1 * ch))
+            crops.append(meta.composed_bgr[y0:y1, x0:x1].copy())
+
+        ruler = self.cfg.current_ruler()
+        eff_px_per_mm: Optional[float] = None
+        if ruler.px_per_mm > 0 and ruler.calibrated_width > 0:
+            eff_px_per_mm = ruler.px_per_mm * (raw_w / float(ruler.calibrated_width))
+
+        measured_temp_c: Optional[float] = None
+        if meta is not None and meta.temp_map_canvas is not None:
+            tm = meta.temp_map_canvas
+            th, tw = tm.shape[:2]
+            tx0 = max(0, min(tw - 1, int(rx0 * tw)))
+            ty0 = max(0, min(th - 1, int(ry0 * th)))
+            tx1 = max(tx0 + 1, min(tw, int(rx1 * tw)))
+            ty1 = max(ty0 + 1, min(th, int(ry1 * th)))
+            sub = tm[ty0:ty1, tx0:tx1]
+            valid = sub[~np.isnan(sub)]
+            if valid.size > 0:
+                measured_temp_c = float(np.percentile(valid, 95))
+
+        primary = crops[0] if crops else None
+        return primary, crops, eff_px_per_mm, measured_temp_c
+
+    def _scan_component_roi(self) -> None:
+        if not self._frozen:
+            self.freeze_btn.setChecked(True)
+        primary, crops, eff_px_per_mm, temp_c = self._capture_component_roi_bundle(
+            burst_count=self.cfg.component_lens.burst_frame_count
+        )
+        if primary is None:
+            self.viewport.show_toast("Mikroskop görüntüsü alınamadı")
+            return
+        self._last_component_roi_bgr = primary
+        self._start_component_worker(
+            roi_bgr=primary,
+            burst_frames=crops,
+            px_per_mm=eff_px_per_mm,
+            measured_temp_c=temp_c,
+        )
+
+    def _manual_component_lookup(self, code: str) -> None:
+        self._start_component_worker(
+            roi_bgr=self._last_component_roi_bgr,
+            manual_code=code,
+            measured_temp_c=self._last_component_result.measured_temp_c if self._last_component_result else None,
+        )
+
+    def _analyze_component_with_ai(self) -> None:
+        verified_code = self.component_lens_panel.user_verified_code()
+        if self._last_component_roi_bgr is None:
+            primary, _, eff_px_per_mm, temp_c = self._capture_component_roi_bundle(burst_count=1)
+            if primary is not None:
+                self._last_component_roi_bgr = primary
+            elif not verified_code:
+                self.viewport.show_toast("Önce Space ile ROI yakalayın veya kod kutusuna kod girin")
+                return
+            else:
+                ruler = self.cfg.current_ruler()
+                eff_px_per_mm = ruler.px_per_mm if ruler.px_per_mm > 0 else None
+                temp_c = self._last_component_result.measured_temp_c if self._last_component_result else None
+        else:
+            ruler = self.cfg.current_ruler()
+            eff_px_per_mm = ruler.px_per_mm if ruler.px_per_mm > 0 else None
+            temp_c = self._last_component_result.measured_temp_c if self._last_component_result else None
+
+        hint = ""
+        if (
+            not verified_code
+            and self._last_component_result
+            and self._last_component_result.detected_code
+        ):
+            hint = f"Local OCR candidate: {self._last_component_result.detected_code}"
+        self._start_component_worker(
+            roi_bgr=self._last_component_roi_bgr,
+            px_per_mm=eff_px_per_mm,
+            measured_temp_c=temp_c,
+            use_ai_vision=True,
+            context_hint=hint,
+            verified_code=verified_code,
+        )
+
+    def _start_component_worker(
+        self,
+        roi_bgr: Optional[np.ndarray],
+        burst_frames: Optional[list[np.ndarray]] = None,
+        px_per_mm: Optional[float] = None,
+        measured_temp_c: Optional[float] = None,
+        manual_code: str = "",
+        use_ai_vision: bool = False,
+        context_hint: str = "",
+        verified_code: str = "",
+    ) -> None:
+        if self._component_worker is not None and self._component_worker.isRunning():
+            return
+        if use_ai_vision and verified_code:
+            msg = f"AI yorumluyor (Kod: {verified_code})..."
+        elif use_ai_vision:
+            msg = "AI Vision analiz ediyor..."
+        else:
+            msg = "Komponent analiz ediliyor..."
+        self.component_lens_panel.set_busy(True, msg)
+        worker = _ComponentAnalysisWorker(
+            service=self.component_service,
+            roi_bgr=roi_bgr,
+            mode=self.component_lens_panel.selected_mode(),
+            rotation_deg=self._component_rot_deg,
+            auto_rotate=self.cfg.component_lens.auto_rotate_ocr,
+            px_per_mm=px_per_mm,
+            measured_temp_c=measured_temp_c,
+            manual_code=manual_code,
+            burst_frames=burst_frames,
+            use_ai_vision=use_ai_vision,
+            context_hint=context_hint,
+            verified_code=verified_code,
+            parent=self,
+        )
+        worker.finished_result.connect(self._on_component_analysis_finished)
+        self._component_worker = worker
+        worker.start()
+
+    def _on_component_analysis_finished(
+        self,
+        result: ComponentAnalysisResult,
+        raw_roi_bgr: Optional[np.ndarray],
+    ) -> None:
+        self._last_component_result = result
+        self.component_lens_panel.display_result(result, raw_roi_bgr=raw_roi_bgr)
+        self.component_api_server.publish_event("component_scanned", result.to_dict())
+        if result.error:
+            self.viewport.show_toast(result.error)
+        elif result.matches:
+            top = result.matches[0]
+            self.viewport.show_toast(f"Tanındı: {top.get('part_number')} ({top.get('package')})")
+        elif result.passive_interpretations:
+            p0 = result.passive_interpretations[0]
+            self.viewport.show_toast(f"{p0.get('component_type')}: {p0.get('formatted_value')}")
+        self._query_elektro_for_current()
+
+    def _learn_component_to_db(self, entry: dict[str, Any]) -> None:
+        base_url = self._elektro_base_url()
+        elektro_cli = ElektroClient(base_url=base_url, timeout_sec=2.5) if base_url else None
+        dlg = ComponentLearnDialog(
+            initial_entry=entry,
+            parent=self,
+            db=self.component_service.db,
+            vision_client=self.component_service.vision_client,
+            roi_bgr=self._last_component_roi_bgr,
+            elektro_client=elektro_cli,
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        saved = dlg.result_entry()
+        try:
+            row_id = self.component_service.learn_component(saved)
+            toast_msg = f"Yerel DB'ye öğretildi: {saved.get('part_number')} (#{row_id})"
+            if dlg.should_sync_elektro() and elektro_cli is not None:
+                e_res = elektro_cli.quick_add_stock(
+                    barkod=str(saved.get("marking_code") or saved.get("part_number") or ""),
+                    stok_adi=f"{saved.get('part_number', '')} ({saved.get('category', '')})".strip(),
+                    stok_kodu=str(saved.get("part_number") or ""),
+                    kilif_tipi=str(saved.get("package") or "SMD"),
+                    raf_konum=dlg.elektro_shelf(),
+                    miktar=1.0,
+                    datasheet_url=str(saved.get("datasheet_url") or ""),
+                )
+                if e_res.get("ok"):
+                    toast_msg += " + Elektro'ya eklendi"
+                else:
+                    toast_msg += f" | Elektro uyarı: {e_res.get('error', '')}"
+            self.viewport.show_toast(toast_msg)
+            code = str(saved.get("marking_code") or saved.get("part_number") or "").strip()
+            if code:
+                self.component_lens_panel.code_edit.setText(code)
+                self._manual_component_lookup(code)
+        except Exception as exc:
+            QMessageBox.warning(self, "Veritabanı Hatası", str(exc))
+
+    def _save_component_card(self) -> None:
+        if self._last_component_result is None:
+            self._scan_component_roi()
+            return
+        idx = self.component_lens_panel.selected_match_index()
+        img_path, json_path, row_id = self.component_service.save_scan_card(
+            self._last_component_result,
+            self._last_component_roi_bgr,
+            selected_index=idx,
+        )
+        self.viewport.trigger_flash()
+        self.viewport.show_toast(f"Kart kaydedildi: {json_path.name}")
+        self.statusBar().showMessage(
+            f"ComponentLens kartı kaydedildi (#{row_id}): {img_path.name}", 4000
+        )
+
+    def _add_component_to_report(self, note_line: str) -> None:
+        clean = str(note_line or "").strip()
+        if not clean:
+            return
+        self._component_report_notes.append(clean)
+        self.component_lens_panel.set_report_added_count(len(self._component_report_notes))
+        self.viewport.show_toast("Parça bilgisi F12 rapor notuna eklendi")
+
+    def _elektro_base_url(self) -> str:
+        return str(self.cfg.component_lens.inventory_endpoint_url or "").strip() or "http://127.0.0.1:8765"
+
+    def _query_elektro_for_current(self) -> None:
+        url = str(self.cfg.component_lens.inventory_endpoint_url or "").strip()
+        if not url:
+            return
+        m = self.component_lens_panel.selected_match()
+        res = self._last_component_result
+        part = str((m or {}).get("part_number") or "")
+        code = str((m or {}).get("marking_code") or (res.detected_code if res else "") or "")
+        eq = str((m or {}).get("equivalents") or "")
+        if not part and not code:
+            return
+        if self._elektro_worker is not None and self._elektro_worker.isRunning():
+            return
+        worker = _ElektroSearchWorker(
+            base_url=url,
+            part_number=part,
+            marking_code=code,
+            equivalents=eq,
+            parent=self,
+        )
+        worker.finished_search.connect(self.component_lens_panel.display_elektro_result)
+        self._elektro_worker = worker
+        worker.start()
+
+    def _adjust_elektro_stock(self, barcode: str, delta: float) -> None:
+        client = ElektroClient(base_url=self._elektro_base_url(), timeout_sec=3.0)
+        res = client.adjust_stock(barcode=barcode, delta=delta, note="ThermalScope Tamir")
+        if res.get("ok"):
+            nq = res.get("new_quantity", 0)
+            self.viewport.show_toast(f"Elektro stok güncellendi: {barcode} → {nq:g}")
+            self._query_elektro_for_current()
+        else:
+            QMessageBox.warning(self, "Elektro Stok Hatası", str(res.get("error", "")))
+
+    def _quick_add_to_elektro(self, initial_data: dict[str, Any]) -> None:
+        dlg = ElektroQuickAddDialog(initial_data=initial_data, parent=self)
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        p = dlg.result_payload()
+        client = ElektroClient(base_url=self._elektro_base_url(), timeout_sec=3.0)
+        res = client.quick_add_stock(**p)
+        if res.get("ok"):
+            self.viewport.show_toast(f"Elektro'ya eklendi: {p['stok_adi']}")
+            self._query_elektro_for_current()
+        else:
+            QMessageBox.warning(self, "Elektro Kayıt Hatası", str(res.get("error", "")))
+
+    def _lookup_component_inventory(self, payload: dict[str, Any]) -> None:
+        ep = str(self.cfg.component_lens.inventory_endpoint_url or "").strip()
+        code = str(payload.get("code", "")).strip()
+        part = str(payload.get("part_number", "")).strip()
+
+        if ep:
+            res = ElektroClient(base_url=ep, timeout_sec=2.5).search_component(
+                part_number=part or code,
+                marking_code=code,
+                equivalents=str((self.component_lens_panel.selected_match() or {}).get("equivalents") or ""),
+            )
+            self.component_lens_panel.display_elektro_result(res)
+            if res.get("online"):
+                if res.get("ok"):
+                    self.viewport.show_toast("Elektro canlı stok sorgulandı")
+                else:
+                    self.viewport.show_toast(str(res.get("error") or "Elektro arama hatası"))
+                return
+
+        # Offline / fallback: publish JSON & copy lookup URL to clipboard
+        self.component_api_server.publish_event("component_inventory_query", payload)
+        api_base = self.component_api_server.base_url()
+        lookup_url = f"{api_base}/api/v1/component/lookup?code={code}"
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(json.dumps(payload, ensure_ascii=False, indent=2))
+        self.component_lens_panel.show_inventory_feedback(
+            f"Elektro çevrimdışı — JSON panoya kopyalandı | API: {lookup_url}", ok=False
+        )
+        self.viewport.show_toast("Envanter JSON panoya kopyalandı")
+
+    def _on_external_inventory_event(self, payload: dict[str, Any]) -> None:
+        if not isinstance(payload, dict):
+            return
+        stock = payload.get("stock_qty")
+        bin_loc = payload.get("bin_location") or payload.get("shelf")
+        part = payload.get("part_number") or payload.get("code") or ""
+        if stock is not None or bin_loc:
+            msg = f"Envanter [{part}]: Stok={stock if stock is not None else '-'} | Raf={bin_loc or '-'}"
+        else:
+            msg = f"Harici Olay: {payload.get('event', 'event')}"
+        self.component_lens_panel.show_inventory_feedback(msg, ok=True)
+
+    @staticmethod
+    def _build_vision_client(cl_cfg: Any) -> VisionClient:
+        backend = str(getattr(cl_cfg, "vision_backend", "opencode") or "opencode")
+        base_url = str(getattr(cl_cfg, "vision_base_url", "http://127.0.0.1:4096") or "").strip()
+        legacy_proxy = str(getattr(cl_cfg, "vision_proxy_url", "") or "").strip()
+        if legacy_proxy and base_url == "http://127.0.0.1:4096" and backend == "opencode":
+            # Respect explicit legacy proxy if user manually edited old config.json
+            return VisionClient(
+                backend="openai_compat",
+                base_url=legacy_proxy,
+                model=str(getattr(cl_cfg, "vision_model", "") or ""),
+                api_key=str(getattr(cl_cfg, "vision_api_key", "") or ""),
+                timeout_sec=float(getattr(cl_cfg, "vision_timeout_sec", 45.0) or 45.0),
+            )
+        return VisionClient(
+            backend=backend,
+            base_url=base_url,
+            provider_id=str(getattr(cl_cfg, "vision_provider_id", "") or ""),
+            model=str(getattr(cl_cfg, "vision_model", "") or ""),
+            username=str(getattr(cl_cfg, "vision_username", "opencode") or "opencode"),
+            api_key=str(getattr(cl_cfg, "vision_api_key", "") or ""),
+            timeout_sec=float(getattr(cl_cfg, "vision_timeout_sec", 45.0) or 45.0),
+        )
+
+    def _apply_component_lens_config(self, new_cfg: ComponentLensConfig) -> None:
+        old_cfg = self.cfg.component_lens
+        new_cfg.vision_proxy_url = ""
+        self.cfg.component_lens = new_cfg
+        self.cfg_mgr.save()
+
+        self.component_service.vision_client = self._build_vision_client(new_cfg)
+        self.component_lens_panel.set_ai_backend_label(new_cfg.vision_backend)
+
+        if (
+            old_cfg.api_enabled != new_cfg.api_enabled
+            or old_cfg.api_port != new_cfg.api_port
+            or old_cfg.api_host != new_cfg.api_host
+        ):
+            self.component_api_server.stop()
+            self.component_api_server = LocalComponentApiServer(
+                service=self.component_service,
+                host=new_cfg.api_host,
+                port=new_cfg.api_port,
+                on_external_event=self._external_inventory_event_signal.emit,
+            )
+            running = self.component_api_server.start() if new_cfg.api_enabled else False
+            self.component_lens_panel.set_api_url(self.component_api_server.base_url(), running)
+
+        self.control_panel.load_config(self.cfg)
+        self.viewport.show_toast("ComponentLens / AI ayarları kaydedildi")
+
+    def open_component_lens_settings(self) -> None:
+        dlg = ComponentLensSettingsDialog(self.cfg.component_lens, parent=self)
+        if dlg.exec() == dlg.DialogCode.Accepted:
+            self._apply_component_lens_config(dlg.updated_config())
+
+    def _toggle_component_ocr_uvc(self, enabled: bool) -> None:
+        cam = self.cfg.camera
+        if enabled:
+            if not self._ocr_uvc_active:
+                self._prev_uvc_snapshot = {
+                    "brightness": cam.microscope_brightness,
+                    "exposure": cam.microscope_exposure,
+                    "contrast": cam.microscope_contrast,
+                    "saturation": cam.microscope_saturation,
+                    "sharpness": cam.microscope_sharpness,
+                    "wb_temp": cam.microscope_wb_temp,
+                    "powerline_hz": cam.microscope_powerline_hz,
+                }
+                self._ocr_uvc_active = True
+            self.control_panel.apply_uvc_preset("SMD OCR (Lazer)")
+        elif self._ocr_uvc_active:
+            self._ocr_uvc_active = False
+            snap = self._prev_uvc_snapshot or {}
+            self._prev_uvc_snapshot = None
+            if snap:
+                self._on_camera_uvc_changed(snap)
+                self.control_panel.load_config(self.cfg)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._kiosk_mode and not self._force_quit:
