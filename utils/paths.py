@@ -22,6 +22,15 @@ def resource_path(rel_path: str | Path) -> Path:
     return base / rel_path
 
 
+def app_icon_paths() -> list[Path]:
+    """Return existing application icon paths in preference order (.ico first, then .png)."""
+    candidates = [
+        resource_path("assets/icons/app_icon.ico"),
+        resource_path("assets/icons/app_icon.png"),
+    ]
+    return [p for p in candidates if p.exists()]
+
+
 def app_root_dir() -> Path:
     """Return the writable runtime directory for config, captures, and reports."""
     if is_frozen():

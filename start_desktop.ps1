@@ -2,6 +2,7 @@ param(
     [switch]$Demo,
     [switch]$NoTray,
     [switch]$Console,
+    [switch]$Exe,
     [switch]$Restart,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs
@@ -37,6 +38,12 @@ $VenvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
 $VenvPythonW = Join-Path $ProjectRoot ".venv\Scripts\pythonw.exe"
 $MainPy = Join-Path $ProjectRoot "main.py"
 $DistExe = Join-Path $ProjectRoot "dist\ThermalScope.exe"
+
+if ($Exe -and (Test-Path $DistExe)) {
+    Write-Host "ThermalScope Masaustu baslatiliyor (dist\ThermalScope.exe)..." -ForegroundColor Green
+    Start-Process -FilePath $DistExe -ArgumentList $LaunchArgs -WorkingDirectory (Split-Path -Parent $DistExe)
+    exit 0
+}
 
 if ($Console -and (Test-Path $VenvPython)) {
     Write-Host "ThermalScope konsol modunda baslatiliyor (.venv\Scripts\python.exe)..." -ForegroundColor Cyan

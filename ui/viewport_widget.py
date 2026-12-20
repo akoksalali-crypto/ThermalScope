@@ -28,7 +28,11 @@ class ViewportWidget(QWidget):
 
     viewport_resized = Signal(int, int)
     zoom_pan_changed = Signal(float, float, float)  # zoom, pan_nx, pan_ny
+    thermal_zoom_pan_changed = Signal(float, float, float)  # th_zoom, th_pan_nx, th_pan_ny
     pip_rect_changed = Signal(list)  # [rx, ry, rw, rh]
+    swap_panels_requested = Signal()
+    split_ratio_changed = Signal(float)
+    split_ratio_committed = Signal(float)
     roi_changed = Signal(object)  # (nx0, ny0, nx1, ny1) or None
     spot_pin_added = Signal(float, float)  # norm_x, norm_y
     reticle_pin_requested = Signal(float, float)  # source-normalized (src_nx, src_ny)
@@ -54,12 +58,24 @@ class ViewportWidget(QWidget):
         self._draw_rect = QRect()
 
         self._tool = InteractionTool.NONE
+        self._display_mode: Optional[DisplayMode] = None
         self._zoom = 1.0
         self._pan_nx = 0.5
         self._pan_ny = 0.5
+        self._thermal_zoom = 1.0
+        self._thermal_pan_nx = 0.5
+        self._thermal_pan_ny = 0.5
+        self._sync_zoom = False
+        self._swap_panels = False
+        self._split_ratio = 0.5
 
         self._panning = False
+        self._pan_target = "micro"
         self._pan_last_pos = QPoint()
+
+        self._split_dragging = False
+        self._panel_drag_source: Optional[str] = None
+        self._panel_drag_pos: Optional[QPoint] = None
 
         self._align_dragging = False
         self._align_last_pos = QPoint()
@@ -120,6 +136,9 @@ class ViewportWidget(QWidget):
         self._drag_start_norm = None
         self._drag_curr_norm = None
         self._active_homography_idx = None
+        self._split_dragging = False
+        self._panel_drag_source = None
+        self._panel_drag_pos = None
         if tool == InteractionTool.NONE:
             self.setCursor(Qt.CursorShape.ArrowCursor)
         elif tool == InteractionTool.HOMOGRAPHY_CALIBRATE:
@@ -128,10 +147,131 @@ class ViewportWidget(QWidget):
             self.setCursor(Qt.CursorShape.CrossCursor)
         self.update()
 
+    def set_display_mode(self, mode: DisplayMode) -> None:
+        self._display_mode = mode
+
     def set_zoom_pan(self, zoom: float, pan_nx: float, pan_ny: float) -> None:
         self._zoom = max(1.0, min(8.0, float(zoom)))
         self._pan_nx = max(0.0, min(1.0, float(pan_nx)))
         self._pan_ny = max(0.0, min(1.0, float(pan_ny)))
+
+    def set_thermal_zoom_pan(self, zoom: float, pan_nx: float, pan_ny: float) -> None:
+        self._thermal_zoom = max(1.0, min(8.0, float(zoom)))
+        self._thermal_pan_nx = max(0.0, min(1.0, float(pan_nx)))
+        self._thermal_pan_ny = max(0.0, min(1.0, float(pan_ny)))
+
+    def set_sync_zoom(self, enabled: bool) -> None:
+        self._sync_zoom = bool(enabled)
+
+    def set_swap_panels(self, swapped: bool) -> None:
+        self._swap_panels = bool(swapped)
+        self.update()
+
+    def set_split_ratio(self, ratio: float) -> None:
+        self._split_ratio = max(0.30, min(0.70, float(ratio)))
+        self.update()
+
+    def _effective_swap(self, mode: DisplayMode) -> bool:
+        if self._meta is not None and self._meta.display_mode == mode:
+            return bool(self._meta.swap_panels)
+        return self._swap_panels
+
+    def _effective_split_norm(self) -> float:
+        if (
+            self._meta is not None
+            and self._meta.display_mode == DisplayMode.SPLIT_SCREEN
+            and self._meta.split_divider_x is not None
+            and self._meta.canvas_w > 0
+        ):
+            return float(self._meta.split_divider_x) / float(self._meta.canvas_w)
+        return self._split_ratio
+
+    def _canvas_rect_to_widget(self, rect: tuple[int, int, int, int]) -> QRect:
+        r = self._draw_rect
+        cw = max(1, self._meta.canvas_w) if self._meta is not None else max(1, r.width())
+        ch = max(1, self._meta.canvas_h) if self._meta is not None else max(1, r.height())
+        rx, ry, rw, rh = rect
+        wx = r.x() + int(round((rx / float(cw)) * r.width()))
+        wy = r.y() + int(round((ry / float(ch)) * r.height()))
+        ww = max(1, int(round((rw / float(cw)) * r.width())))
+        wh = max(1, int(round((rh / float(ch)) * r.height())))
+        return QRect(wx, wy, ww, wh)
+
+    def _hit_panel_drag_handle(self, pos: QPoint) -> Optional[str]:
+        if self._tool != InteractionTool.NONE or self._meta is None:
+            return None
+        mode = self._effective_display_mode()
+        if mode not in (DisplayMode.SPLIT_SCREEN, DisplayMode.PIP):
+            return None
+        if self._meta.display_mode != mode:
+            return None
+        for cam_key, crect in self._meta.panel_drag_handles:
+            wrect = self._canvas_rect_to_widget(crect).adjusted(-4, -4, 4, 4)
+            if wrect.contains(pos):
+                return cam_key
+        return None
+
+    def _is_on_split_divider(self, pos: QPoint) -> bool:
+        if self._tool != InteractionTool.NONE:
+            return False
+        mode = self._effective_display_mode()
+        if mode != DisplayMode.SPLIT_SCREEN or self._draw_rect.width() <= 0:
+            return False
+        div_x = self._draw_rect.x() + int(round(self._effective_split_norm() * self._draw_rect.width()))
+        return abs(pos.x() - div_x) <= 7
+
+    def _drop_zone_for_swap(
+        self, source_cam: str, pos: QPoint
+    ) -> tuple[bool, Optional[QRect]]:
+        r = self._draw_rect
+        if r.isEmpty():
+            return False, None
+        mode = self._effective_display_mode()
+        swapped = self._effective_swap(mode)
+        nx, ny = self._widget_to_norm(pos)
+
+        if mode == DisplayMode.SPLIT_SCREEN:
+            split_n = self._effective_split_norm()
+            div_wx = r.x() + int(round(split_n * r.width()))
+            src_on_left = (not swapped and source_cam == "micro") or (swapped and source_cam == "thermal")
+            if src_on_left:
+                target_rect = QRect(div_wx, r.y(), max(1, r.right() - div_wx + 1), r.height())
+                return nx >= split_n, target_rect
+            target_rect = QRect(r.x(), r.y(), max(1, div_wx - r.x()), r.height())
+            return nx < split_n, target_rect
+
+        if mode == DisplayMode.PIP:
+            meta_matches = self._meta is not None and self._meta.display_mode == mode
+            if meta_matches and self._meta.pip_rect_px is not None:
+                pip_wrect = self._canvas_rect_to_widget(self._meta.pip_rect_px)
+            else:
+                rx, ry, rw, rh = self._pip_norm
+                pip_wrect = QRect(
+                    r.x() + int(round(rx * r.width())),
+                    r.y() + int(round(ry * r.height())),
+                    max(1, int(round(rw * r.width()))),
+                    max(1, int(round(rh * r.height()))),
+                )
+            src_in_pip = (not swapped and source_cam == "thermal") or (swapped and source_cam == "micro")
+            in_pip = pip_wrect.contains(pos)
+            if src_in_pip:
+                return (not in_pip), r
+            return in_pip, pip_wrect
+
+        return False, None
+
+    def _effective_display_mode(self) -> DisplayMode:
+        if self._display_mode is not None:
+            return self._display_mode
+        if self._meta is not None:
+            return self._meta.display_mode
+        return DisplayMode.OVERLAY
+
+    def hover_zoom_target(self) -> str:
+        mode = self._effective_display_mode()
+        if self._hover_pos is None:
+            return "thermal" if mode == DisplayMode.THERMAL_ONLY else "micro"
+        return self._hit_zoom_target(self._hover_pos)[0]
 
     def set_pip_rect_norm(self, rect_norm: list[float]) -> None:
         if len(rect_norm) == 4:
@@ -217,6 +357,145 @@ class ViewportWidget(QWidget):
             self._hover_is_delta = self._meta.is_delta
         self.cursor_telemetry.emit(nx, ny, self._hover_temp_c)
 
+    @staticmethod
+    def _rect_panel_coords(
+        nx: float,
+        ny: float,
+        cw: int,
+        ch: int,
+        rect: tuple[int, int, int, int],
+    ) -> tuple[tuple[float, float], tuple[float, float]]:
+        ox, oy, nw, nh = rect
+        px = (nx * cw - ox) / float(max(1, nw))
+        py = (ny * ch - oy) / float(max(1, nh))
+        return (
+            (max(0.0, min(1.0, px)), max(0.0, min(1.0, py))),
+            (float(cw) / float(max(1, nw)), float(ch) / float(max(1, nh))),
+        )
+
+    def _hit_zoom_target(
+        self, pos: QPoint
+    ) -> tuple[str, tuple[float, float], tuple[float, float]]:
+        """Return `(target ['micro'|'thermal'], (anchor_nx, anchor_ny), (pan_sx, pan_sy))`."""
+        nx, ny = self._widget_to_norm(pos)
+        mode = self._effective_display_mode()
+        meta_matches = self._meta is not None and self._meta.display_mode == mode
+        cw = max(1, self._meta.canvas_w) if self._meta is not None else max(1, self._draw_rect.width())
+        ch = max(1, self._meta.canvas_h) if self._meta is not None else max(1, self._draw_rect.height())
+
+        if mode == DisplayMode.THERMAL_ONLY:
+            if meta_matches and self._meta.thermal_dst_rect is not None:
+                anchor, pscale = self._rect_panel_coords(
+                    nx, ny, cw, ch, self._meta.thermal_dst_rect
+                )
+                return "thermal", anchor, pscale
+            return "thermal", (nx, ny), (1.0, 1.0)
+
+        if mode == DisplayMode.SPLIT_SCREEN:
+            split_n = self._effective_split_norm()
+            swapped = self._effective_swap(mode)
+            on_left = nx < split_n
+            if on_left:
+                target = "thermal" if swapped else "micro"
+                default_nx = max(0.0, min(1.0, nx / max(1e-4, split_n)))
+                default_sx = 1.0 / max(1e-4, split_n)
+            else:
+                target = "micro" if swapped else "thermal"
+                default_nx = max(0.0, min(1.0, (nx - split_n) / max(1e-4, 1.0 - split_n)))
+                default_sx = 1.0 / max(1e-4, 1.0 - split_n)
+            dst_rect = (
+                (self._meta.thermal_dst_rect if target == "thermal" else self._meta.micro_dst_rect)
+                if meta_matches
+                else None
+            )
+            if dst_rect is not None:
+                anchor, pscale = self._rect_panel_coords(nx, ny, cw, ch, dst_rect)
+                return target, anchor, pscale
+            return target, (default_nx, ny), (default_sx, 1.0)
+
+        if mode == DisplayMode.SPLIT_FREEZE:
+            hx = (nx * 2.0) if nx < 0.5 else ((nx - 0.5) * 2.0)
+            return "micro", (max(0.0, min(1.0, hx)), ny), (2.0, 1.0)
+
+        if mode == DisplayMode.PIP:
+            swapped = self._effective_swap(mode)
+            pip_target = "micro" if swapped else "thermal"
+            bg_target = "thermal" if swapped else "micro"
+            if meta_matches and self._meta.pip_rect_px is not None:
+                px, py, pw, ph = self._meta.pip_rect_px
+                cx_px = nx * cw
+                cy_px = ny * ch
+                if px <= cx_px <= px + pw and py <= cy_px <= py + ph:
+                    inner_rect = (
+                        self._meta.micro_dst_rect if pip_target == "micro" else self._meta.thermal_dst_rect
+                    ) or self._meta.pip_rect_px
+                    anchor, pscale = self._rect_panel_coords(nx, ny, cw, ch, inner_rect)
+                    return pip_target, anchor, pscale
+            elif len(self._pip_norm) == 4:
+                rx, ry, rw, rh = self._pip_norm
+                if rx <= nx <= rx + rw and ry <= ny <= ry + rh:
+                    return (
+                        pip_target,
+                        (
+                            max(0.0, min(1.0, (nx - rx) / max(1e-4, rw))),
+                            max(0.0, min(1.0, (ny - ry) / max(1e-4, rh))),
+                        ),
+                        (1.0 / max(1e-4, rw), 1.0 / max(1e-4, rh)),
+                    )
+            bg_rect = (
+                (self._meta.thermal_dst_rect if bg_target == "thermal" else self._meta.micro_dst_rect)
+                if meta_matches
+                else None
+            )
+            if bg_rect is not None:
+                anchor, pscale = self._rect_panel_coords(nx, ny, cw, ch, bg_rect)
+                return bg_target, anchor, pscale
+            return bg_target, (nx, ny), (1.0, 1.0)
+
+        if meta_matches and self._meta.micro_dst_rect is not None:
+            anchor, pscale = self._rect_panel_coords(
+                nx, ny, cw, ch, self._meta.micro_dst_rect
+            )
+            return "micro", anchor, pscale
+        return "micro", (nx, ny), (1.0, 1.0)
+
+    @staticmethod
+    def _apply_zoom_step(
+        old_zoom: float,
+        pan_nx: float,
+        pan_ny: float,
+        factor: float,
+        anchor_nx: float,
+        anchor_ny: float,
+    ) -> Optional[tuple[float, float, float]]:
+        new_zoom = max(1.0, min(8.0, old_zoom * factor))
+        if abs(new_zoom - old_zoom) < 1e-4:
+            return None
+        if new_zoom <= 1.02:
+            return 1.0, 0.5, 0.5
+        half_old = 0.5 / old_zoom
+        src_x = pan_nx + (anchor_nx - 0.5) * (2.0 * half_old)
+        src_y = pan_ny + (anchor_ny - 0.5) * (2.0 * half_old)
+        half_new = 0.5 / new_zoom
+        new_pan_x = max(half_new, min(1.0 - half_new, src_x - (anchor_nx - 0.5) * (2.0 * half_new)))
+        new_pan_y = max(half_new, min(1.0 - half_new, src_y - (anchor_ny - 0.5) * (2.0 * half_new)))
+        return new_zoom, new_pan_x, new_pan_y
+
+    @staticmethod
+    def _apply_pan_delta(
+        zoom: float,
+        pan_nx: float,
+        pan_ny: float,
+        dx: float,
+        dy: float,
+    ) -> tuple[float, float]:
+        z = max(1.0, float(zoom))
+        half = 0.5 / z
+        return (
+            max(half, min(1.0 - half, pan_nx - dx / z)),
+            max(half, min(1.0 - half, pan_ny - dy / z)),
+        )
+
     def wheelEvent(self, event: QWheelEvent) -> None:
         delta = event.angleDelta().y()
         if delta == 0:
@@ -225,31 +504,25 @@ class ViewportWidget(QWidget):
             self.alignment_scale_delta.emit(0.02 if delta > 0 else -0.02)
             return
         factor = 1.18 if delta > 0 else (1.0 / 1.18)
-        old_zoom = self._zoom
-        new_zoom = max(1.0, min(8.0, old_zoom * factor))
-        if abs(new_zoom - old_zoom) < 1e-4:
-            return
+        target, (ax, ay), _ = self._hit_zoom_target(event.position().toPoint())
+        mode = self._effective_display_mode()
+        sync_both = self._sync_zoom and mode in (DisplayMode.SPLIT_SCREEN, DisplayMode.PIP)
 
-        # Zoom toward mouse cursor position
-        nx, ny = self._widget_to_norm(event.position().toPoint())
-        if new_zoom <= 1.02:
-            new_zoom = 1.0
-            new_pan_x, new_pan_y = 0.5, 0.5
-        else:
-            # Map viewport cursor norm into source normalized coords at old zoom, keep under cursor
-            half_old = 0.5 / old_zoom
-            src_x = self._pan_nx + (nx - 0.5) * (2.0 * half_old)
-            src_y = self._pan_ny + (ny - 0.5) * (2.0 * half_old)
-            half_new = 0.5 / new_zoom
-            new_pan_x = src_x - (nx - 0.5) * (2.0 * half_new)
-            new_pan_y = src_y - (ny - 0.5) * (2.0 * half_new)
-            new_pan_x = max(half_new, min(1.0 - half_new, new_pan_x))
-            new_pan_y = max(half_new, min(1.0 - half_new, new_pan_y))
+        if sync_both or target == "micro":
+            res_m = self._apply_zoom_step(self._zoom, self._pan_nx, self._pan_ny, factor, ax, ay)
+            if res_m is not None:
+                self._zoom, self._pan_nx, self._pan_ny = res_m
+                self.zoom_pan_changed.emit(self._zoom, self._pan_nx, self._pan_ny)
 
-        self._zoom = new_zoom
-        self._pan_nx = new_pan_x
-        self._pan_ny = new_pan_y
-        self.zoom_pan_changed.emit(self._zoom, self._pan_nx, self._pan_ny)
+        if sync_both or target == "thermal":
+            res_t = self._apply_zoom_step(
+                self._thermal_zoom, self._thermal_pan_nx, self._thermal_pan_ny, factor, ax, ay
+            )
+            if res_t is not None:
+                self._thermal_zoom, self._thermal_pan_nx, self._thermal_pan_ny = res_t
+                self.thermal_zoom_pan_changed.emit(
+                    self._thermal_zoom, self._thermal_pan_nx, self._thermal_pan_ny
+                )
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         pos = event.position().toPoint()
@@ -259,9 +532,13 @@ class ViewportWidget(QWidget):
             return
         if ctrl_held and event.button() == Qt.MouseButton.LeftButton:
             nx, ny = self._widget_to_norm(pos)
-            mode = self._meta.display_mode if self._meta is not None else DisplayMode.OVERLAY
+            mode = self._effective_display_mode()
             if mode == DisplayMode.SPLIT_SCREEN:
-                hx = (nx * 2.0) if nx < 0.5 else ((nx - 0.5) * 2.0)
+                split_n = self._effective_split_norm()
+                if nx < split_n:
+                    hx = nx / max(1e-4, split_n)
+                else:
+                    hx = (nx - split_n) / max(1e-4, 1.0 - split_n)
                 half = 0.5 / max(1.0, self._zoom)
                 src_nx = max(0.0, min(1.0, self._pan_nx + (hx - 0.5) * (2.0 * half)))
                 src_ny = max(0.0, min(1.0, self._pan_ny + (ny - 0.5) * (2.0 * half)))
@@ -286,6 +563,7 @@ class ViewportWidget(QWidget):
 
         if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
             self._panning = True
+            self._pan_target, _, _ = self._hit_zoom_target(pos)
             self._pan_last_pos = pos
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
@@ -330,6 +608,19 @@ class ViewportWidget(QWidget):
                 self.setCursor(Qt.CursorShape.SizeAllCursor)
                 return
 
+        if self._tool == InteractionTool.NONE and self._is_on_split_divider(pos):
+            self._split_dragging = True
+            self.setCursor(Qt.CursorShape.SplitHCursor)
+            return
+
+        drag_cam = self._hit_panel_drag_handle(pos)
+        if drag_cam is not None:
+            self._panel_drag_source = drag_cam
+            self._panel_drag_pos = pos
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.update()
+            return
+
         if self._tool == InteractionTool.NONE and self._meta is not None:
             if (
                 self._meta.display_mode == DisplayMode.PIP
@@ -362,16 +653,61 @@ class ViewportWidget(QWidget):
         self._hover_pos = pos
         self._refresh_hover_temp()
 
+        if self._split_dragging:
+            r = self._draw_rect
+            if r.width() > 0:
+                ratio = (pos.x() - r.x()) / float(r.width())
+                self._split_ratio = max(0.30, min(0.70, ratio))
+                self.split_ratio_changed.emit(self._split_ratio)
+            return
+
+        if self._panel_drag_source is not None:
+            self._panel_drag_pos = pos
+            self.update()
+            return
+
         if self._panning:
             r = self._draw_rect
             if r.width() > 0 and r.height() > 0:
                 dx = (pos.x() - self._pan_last_pos.x()) / float(r.width())
                 dy = (pos.y() - self._pan_last_pos.y()) / float(r.height())
+                _, _, (psx, psy) = self._hit_zoom_target(self._pan_last_pos)
                 self._pan_last_pos = pos
-                half = 0.5 / max(1.0, self._zoom)
-                self._pan_nx = max(half, min(1.0 - half, self._pan_nx - dx / self._zoom))
-                self._pan_ny = max(half, min(1.0 - half, self._pan_ny - dy / self._zoom))
-                self.zoom_pan_changed.emit(self._zoom, self._pan_nx, self._pan_ny)
+                mode = self._effective_display_mode()
+                sync_both = self._sync_zoom and mode in (DisplayMode.SPLIT_SCREEN, DisplayMode.PIP)
+                if sync_both or self._pan_target == "micro":
+                    self._pan_nx, self._pan_ny = self._apply_pan_delta(
+                        self._zoom, self._pan_nx, self._pan_ny, dx * psx, dy * psy
+                    )
+                    self.zoom_pan_changed.emit(self._zoom, self._pan_nx, self._pan_ny)
+                if sync_both or self._pan_target == "thermal":
+                    self._thermal_pan_nx, self._thermal_pan_ny = self._apply_pan_delta(
+                        self._thermal_zoom,
+                        self._thermal_pan_nx,
+                        self._thermal_pan_ny,
+                        dx * psx,
+                        dy * psy,
+                    )
+                    self.thermal_zoom_pan_changed.emit(
+                        self._thermal_zoom, self._thermal_pan_nx, self._thermal_pan_ny
+                    )
+            return
+
+        if self._split_dragging:
+            self._split_dragging = False
+            self.set_tool(self._tool)
+            self.split_ratio_committed.emit(self._split_ratio)
+            return
+
+        if self._panel_drag_source is not None:
+            src_cam = self._panel_drag_source
+            self._panel_drag_source = None
+            self._panel_drag_pos = None
+            ok_drop, _ = self._drop_zone_for_swap(src_cam, event.position().toPoint())
+            self.set_tool(self._tool)
+            self.update()
+            if ok_drop:
+                self.swap_panels_requested.emit()
             return
 
         if self._align_dragging:
@@ -446,6 +782,15 @@ class ViewportWidget(QWidget):
         if self._drag_start_norm is not None:
             self._drag_curr_norm = (nx, ny)
             self.update()
+            return
+
+        if self._tool == InteractionTool.NONE:
+            if self._is_on_split_divider(pos):
+                self.setCursor(Qt.CursorShape.SplitHCursor)
+            elif self._hit_panel_drag_handle(pos) is not None:
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            else:
+                self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
@@ -455,6 +800,23 @@ class ViewportWidget(QWidget):
             return
 
         if event.button() != Qt.MouseButton.LeftButton:
+            return
+
+        if self._split_dragging:
+            self._split_dragging = False
+            self.set_tool(self._tool)
+            self.split_ratio_committed.emit(self._split_ratio)
+            return
+
+        if self._panel_drag_source is not None:
+            src_cam = self._panel_drag_source
+            self._panel_drag_source = None
+            self._panel_drag_pos = None
+            ok_drop, _ = self._drop_zone_for_swap(src_cam, event.position().toPoint())
+            self.set_tool(self._tool)
+            self.update()
+            if ok_drop:
+                self.swap_panels_requested.emit()
             return
 
         if self._align_dragging:
@@ -489,6 +851,24 @@ class ViewportWidget(QWidget):
                 elif self._tool == InteractionTool.RULER_CALIBRATE:
                     self.calibration_line_drawn.emit(p1, p2)
             self.update()
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._tool == InteractionTool.NONE:
+            pos = event.position().toPoint()
+            mode = self._effective_display_mode()
+            if self._is_on_split_divider(pos):
+                self._split_ratio = 0.5
+                self.split_ratio_changed.emit(0.5)
+                self.split_ratio_committed.emit(0.5)
+                return
+            if self._hit_panel_drag_handle(pos) is not None:
+                self.swap_panels_requested.emit()
+                return
+            if mode == DisplayMode.PIP and self._meta is not None and self._meta.pip_rect_px is not None:
+                if self._canvas_rect_to_widget(self._meta.pip_rect_px).contains(pos):
+                    self.swap_panels_requested.emit()
+                    return
+        super().mouseDoubleClickEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._hover_pos = None
@@ -531,6 +911,10 @@ class ViewportWidget(QWidget):
         if self._component_lens_active:
             self._draw_component_roi(p)
 
+        # Drag & Drop panel swap Ghost overlay
+        if self._panel_drag_source is not None and self._panel_drag_pos is not None:
+            self._draw_panel_drag_overlay(p)
+
         # Live cursor temperature badge
         if self._hover_pos is not None and self._hover_temp_c is not None:
             unit = "ΔT" if self._hover_is_delta else "°C"
@@ -570,6 +954,43 @@ class ViewportWidget(QWidget):
         p.drawRoundedRect(box, 8, 8)
         p.setPen(QColor("#F8FAFC"))
         p.drawText(box, Qt.AlignmentFlag.AlignCenter, self._toast_text)
+
+    def _draw_panel_drag_overlay(self, p: QPainter) -> None:
+        src = self._panel_drag_source
+        pos = self._panel_drag_pos
+        if src is None or pos is None:
+            return
+        is_valid, target_rect = self._drop_zone_for_swap(src, pos)
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if target_rect is not None and not target_rect.isEmpty():
+            if is_valid:
+                p.fillRect(target_rect, QColor(6, 182, 212, 48))
+                p.setPen(QPen(QColor("#06B6D4"), 3, Qt.PenStyle.DashLine))
+                p.drawRect(target_rect.adjusted(2, 2, -2, -2))
+                pill_w, pill_h = 220, 34
+                px = target_rect.center().x() - pill_w // 2
+                py = target_rect.center().y() - pill_h // 2
+                pill = QRect(px, py, pill_w, pill_h)
+                p.setBrush(QColor(15, 23, 32, 235))
+                p.setPen(QPen(QColor("#06B6D4"), 1.5))
+                p.drawRoundedRect(pill, 8, 8)
+                p.setPen(QColor("#F8FAFC"))
+                p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+                p.drawText(pill, Qt.AlignmentFlag.AlignCenter, "⇄ Bırak: Panelleri Değiştir")
+            else:
+                p.setPen(QPen(QColor(245, 158, 11, 180), 2, Qt.PenStyle.DashLine))
+                p.drawRect(target_rect.adjusted(2, 2, -2, -2))
+
+        label = "⇄ 4K MİKROSKOP" if src == "micro" else "⇄ TERMAL P2 PRO"
+        ghost = QRect(pos.x() + 12, pos.y() + 12, 144, 26)
+        p.setBrush(QColor(20, 26, 34, 230))
+        p.setPen(QPen(QColor("#06B6D4" if is_valid else "#F59E0B"), 1.5))
+        p.drawRoundedRect(ghost, 6, 6)
+        p.setPen(QColor("#F8FAFC"))
+        p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        p.drawText(ghost, Qt.AlignmentFlag.AlignCenter, label)
+        p.restore()
 
     def _draw_component_roi(self, p: QPainter) -> None:
         r = self._draw_rect

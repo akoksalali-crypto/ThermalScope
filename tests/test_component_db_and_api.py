@@ -272,6 +272,9 @@ def test_vision_client_opencode_spa_html_fallback_to_api_prefix():
                 self._send(200, "text/html", "<!doctype html><html><body>OpenCode SPA</body></html>")
 
         def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 0:
+                self.rfile.read(length)
             if self.path == "/api/session":
                 self._send(200, "application/json", json.dumps({"id": "ses_api_1"}))
             elif self.path == "/api/session/ses_api_1/message":

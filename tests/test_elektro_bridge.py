@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import base64
 import json
 import threading
 import urllib.parse
 
 from PySide6.QtWidgets import QApplication
 
-from services.elektro_client import ElektroClient
+from core.config_manager import ComponentLensConfig
+from services.elektro_client import (
+    ELEKTRO_PAIR_PREFIX,
+    ELEKTRO_TOKEN_HEADER,
+    ElektroClient,
+    parse_elektro_pairing_code,
+)
 from ui.component_lens_panel import ComponentLensPanel
+from ui.component_lens_settings_dialog import ComponentLensSettingsDialog
 from ui.elektro_quick_add_dialog import ElektroQuickAddDialog
 
 
@@ -242,3 +250,126 @@ def test_elektro_client_old_build_404_distinguished_from_offline(monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_elektro_pairing_code_parsing_and_token_auth(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    _get_app()
+
+    secret = "elektro_test_secret_token_123456"
+    raw_json = json.dumps({"url": "http://192.168.1.42:8765/", "token": secret}).encode("utf-8")
+    pair_code = ELEKTRO_PAIR_PREFIX + base64.urlsafe_b64encode(raw_json).decode("ascii").rstrip("=")
+
+    parsed = parse_elektro_pairing_code(pair_code)
+    assert parsed == ("http://192.168.1.42:8765", secret)
+    assert parse_elektro_pairing_code("http://127.0.0.1:8765") is None
+    assert parse_elektro_pairing_code("elektro-pair:invalid!!!") is None
+
+    inventory = {
+        "J3Y": {
+            "ID": 1,
+            "BARKOD": "J3Y",
+            "STOK_ADI": "S8050 NPN",
+            "STOK_KODU": "S8050",
+            "MIKTAR": 7.0,
+            "BIRIM": "ADET",
+            "KILIF_TIPI": "SOT-23",
+            "RAF_KONUM": "A-01",
+        }
+    }
+
+    class _AuthElektroHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict):
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _authorized(self) -> bool:
+            tok = (self.headers.get(ELEKTRO_TOKEN_HEADER) or "").strip()
+            return tok == secret
+
+        def do_GET(self):  # noqa: N802
+            parsed_url = urllib.parse.urlparse(self.path)
+            if parsed_url.path == "/api/status":
+                self._json(
+                    200,
+                    {
+                        "status": "online",
+                        "deviceName": "Elektro Korumalı PC",
+                        "productCount": len(inventory),
+                        "totalStock": 7.0,
+                        "authRequired": True,
+                    },
+                )
+                return
+            if not self._authorized():
+                self._json(401, {"success": False, "error": "Yetkisiz erişim"})
+                return
+            if parsed_url.path == "/api/stock/search":
+                q = (urllib.parse.parse_qs(parsed_url.query).get("q") or [""])[0].strip().lower()
+                hits = [v for v in inventory.values() if not q or q in v["STOK_ADI"].lower() or q in v["BARKOD"].lower()]
+                self._json(200, {"items": hits})
+            else:
+                self._json(404, {"error": "not found"})
+
+        def do_POST(self):  # noqa: N802
+            if not self._authorized():
+                self._json(401, {"success": False, "error": "Yetkisiz erişim"})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if self.path == "/api/stock/adjust":
+                bc = str(body.get("barcode") or "")
+                delta = float(body.get("delta") or 0.0)
+                inventory[bc]["MIKTAR"] += delta
+                self._json(200, {"success": True, "newQuantity": inventory[bc]["MIKTAR"], "item": inventory[bc]})
+            else:
+                self._json(404, {"error": "not found"})
+
+    srv = HTTPServer(("127.0.0.1", 0), _AuthElektroHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        url = f"http://127.0.0.1:{port}"
+        no_tok = ElektroClient(base_url=url, timeout_sec=2.0)
+        st_missing = no_tok.test_status()
+        assert st_missing["ok"] is False
+        assert st_missing["auth_required"] is True
+        assert "anahtarı girilmemiş" in st_missing["message"].lower()
+
+        bad_tok = ElektroClient(base_url=url, timeout_sec=2.0, access_token="wrong-token")
+        assert bad_tok.test_status()["ok"] is False
+        assert "401" in bad_tok.search_component("S8050")["error"]
+        assert "401" in bad_tok.adjust_stock("J3Y", -1.0)["error"]
+
+        good_tok = ElektroClient(base_url=url, timeout_sec=2.0, access_token=secret)
+        st_ok = good_tok.test_status()
+        assert st_ok["ok"] is True
+        assert st_ok["auth_required"] is True
+        srch = good_tok.search_component("S8050", "J3Y")
+        assert srch["ok"] is True and len(srch["exact"]) == 1
+        adj = good_tok.adjust_stock("J3Y", -1.0)
+        assert adj["ok"] is True and adj["new_quantity"] == 6.0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Settings dialog automatically splits pasted elektro-pair:... into URL + token
+    dlg = ComponentLensSettingsDialog(ComponentLensConfig())
+    try:
+        dlg.inv_url_edit.setText(pair_code)
+        assert dlg.inv_url_edit.text() == "http://192.168.1.42:8765"
+        assert dlg.inv_token_edit.text() == secret
+        dlg._on_save()
+        saved = dlg.updated_config()
+        assert saved.inventory_endpoint_url == "http://192.168.1.42:8765"
+        assert saved.inventory_api_token == secret
+    finally:
+        dlg.close()

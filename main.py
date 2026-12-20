@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import sys
 
 from PySide6.QtGui import QIcon
@@ -11,8 +12,30 @@ from PySide6.QtWidgets import QApplication
 from core.config_manager import ConfigManager
 from ui.main_window import MainWindow
 from ui.theme import INDUSTRIAL_DARK_QSS
-from utils.paths import resource_path
+from utils.paths import app_icon_paths
 from utils.single_instance import SingleInstanceGuard
+
+APP_USER_MODEL_ID = "MarmaraProjects.ThermalScope.Desktop"
+
+
+def set_windows_app_user_model_id(app_id: str = APP_USER_MODEL_ID) -> bool:
+    """Set explicit Win32 AppUserModelID so Python launches use ThermalScope's taskbar icon."""
+    if sys.platform != "win32":
+        return False
+    try:
+        shell32 = ctypes.windll.shell32
+        rc = int(shell32.SetCurrentProcessExplicitAppUserModelID(str(app_id)))
+        return rc == 0
+    except Exception:
+        return False
+
+
+def build_app_icon() -> QIcon:
+    """Build a multi-resolution QIcon preferring native Windows .ico frames."""
+    icon = QIcon()
+    for p in app_icon_paths():
+        icon.addFile(str(p))
+    return icon
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -57,8 +80,18 @@ def resolve_kiosk_mode(args: argparse.Namespace, cfg_kiosk: bool) -> bool:
     return bool(cfg_kiosk)
 
 
+def resolve_startup_show_mode(is_kiosk: bool, start_hidden: bool) -> str:
+    """Return initial window show mode: 'fullscreen', 'hidden', or 'maximized'."""
+    if is_kiosk:
+        return "fullscreen"
+    if start_hidden:
+        return "hidden"
+    return "maximized"
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    set_windows_app_user_model_id()
 
     guard = SingleInstanceGuard()
     if guard.already_running:
@@ -71,9 +104,9 @@ def main(argv: list[str] | None = None) -> int:
     app.setOrganizationName("ThermalScope")
     app.setStyleSheet(INDUSTRIAL_DARK_QSS)
 
-    icon_path = resource_path("assets/icons/app_icon.png")
-    if icon_path.exists():
-        app.setWindowIcon(QIcon(str(icon_path)))
+    app_icon = build_app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
 
     cfg_mgr = ConfigManager()
     cfg = cfg_mgr.load()
@@ -91,10 +124,11 @@ def main(argv: list[str] | None = None) -> int:
         start_hidden=start_hidden,
         kiosk_mode=is_kiosk,
     )
-    if is_kiosk:
+    show_mode = resolve_startup_show_mode(is_kiosk, start_hidden)
+    if show_mode == "fullscreen":
         window.showFullScreen()
-    elif not start_hidden:
-        window.show()
+    elif show_mode == "maximized":
+        window.showMaximized()
 
     try:
         return app.exec()

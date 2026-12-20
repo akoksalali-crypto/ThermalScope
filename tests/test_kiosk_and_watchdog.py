@@ -15,7 +15,13 @@ from core.camera_discovery import (
 from core.capture_threads import MicroscopeThread, ThermalThread
 from core.compositor import CompositeState, CompositorEngine, DisplayMode
 from core.config_manager import ConfigManager
-from main import parse_args, resolve_kiosk_mode
+from main import (
+    build_app_icon,
+    parse_args,
+    resolve_kiosk_mode,
+    resolve_startup_show_mode,
+    set_windows_app_user_model_id,
+)
 
 
 def test_resolve_camera_device_three_layer_matching():
@@ -634,3 +640,54 @@ def test_thermal_prefers_msmf_radiometric_over_dshow_bgr(monkeypatch):
         assert tf.max_pos == (80, 40)
     finally:
         thread.stop()
+
+
+def test_app_icon_prefers_ico_and_app_user_model_id(monkeypatch):
+    import sys
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from utils.paths import app_icon_paths
+
+    QApplication.instance() or QApplication([])
+    paths = app_icon_paths()
+    assert len(paths) >= 1
+    assert paths[0].name == "app_icon.ico"
+
+    icon = build_app_icon()
+    assert icon.isNull() is False
+
+    if sys.platform == "win32":
+        assert set_windows_app_user_model_id() is True
+
+
+def test_startup_maximized_and_tray_restore_preserves_maximized(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from ui.main_window import MainWindow
+
+    assert resolve_startup_show_mode(is_kiosk=False, start_hidden=False) == "maximized"
+    assert resolve_startup_show_mode(is_kiosk=True, start_hidden=False) == "fullscreen"
+    assert resolve_startup_show_mode(is_kiosk=False, start_hidden=True) == "hidden"
+
+    app = QApplication.instance() or QApplication([])
+    cfg_mgr = ConfigManager(tmp_path / "cfg_max.json")
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        demo_mode=True,
+        enable_tray=False,
+        kiosk_mode=False,
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(win, "showMaximized", lambda: calls.append("maximized"))
+    monkeypatch.setattr(win, "showNormal", lambda: calls.append("normal"))
+    try:
+        win.enter_sleep_mode()
+        win._restore_maximized = True
+        win._restore_fullscreen = False
+        win.wake_from_tray()
+        assert calls == ["maximized"]
+    finally:
+        win._force_quit = True
+        win.close()
+        app.processEvents()

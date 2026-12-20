@@ -23,8 +23,29 @@ from PySide6.QtWidgets import (
 )
 
 from core.config_manager import ComponentLensConfig
-from services.elektro_client import ElektroClient
+from services.elektro_client import ElektroClient, parse_elektro_pairing_code
 from services.vision_client import GEMINI_BASE_URL, GEMINI_MODELS, VisionClient
+
+
+def apply_elektro_pairing_input(
+    raw: str,
+    url_edit: QLineEdit,
+    token_edit: QLineEdit,
+) -> bool:
+    """Split an `elektro-pair:...` string into separate URL and token edits."""
+    parsed = parse_elektro_pairing_code(raw)
+    if parsed is None:
+        return False
+    url, token = parsed
+    url_edit.blockSignals(True)
+    token_edit.blockSignals(True)
+    try:
+        url_edit.setText(url)
+        token_edit.setText(token)
+    finally:
+        url_edit.blockSignals(False)
+        token_edit.blockSignals(False)
+    return True
 
 
 class ComponentLensSettingsDialog(QDialog):
@@ -99,7 +120,17 @@ class ComponentLensSettingsDialog(QDialog):
         self.api_port_spin.setValue(int(cfg.api_port or 8766))
 
         self.inv_url_edit = QLineEdit(str(cfg.inventory_endpoint_url or ""))
-        self.inv_url_edit.setPlaceholderText("http://127.0.0.1:8765 (Elektro Wi-Fi Sunucu)")
+        self.inv_url_edit.setPlaceholderText("http://127.0.0.1:8765 veya elektro-pair:... yapıştırın")
+        self.inv_token_edit = QLineEdit(str(getattr(cfg, "inventory_api_token", "") or ""))
+        self.inv_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.inv_token_edit.setPlaceholderText("Eşleştirme anahtarı (x-elektro-token) veya elektro-pair:...")
+        self.inv_show_token_chk = QCheckBox("Göster")
+        tok_row = QHBoxLayout()
+        tok_row.setContentsMargins(0, 0, 0, 0)
+        tok_row.setSpacing(4)
+        tok_row.addWidget(self.inv_token_edit, 1)
+        tok_row.addWidget(self.inv_show_token_chk, 0)
+
         self.elektro_test_btn = QPushButton("Elektro Bağlantı Testi")
         self.elektro_status_lbl = QLabel("")
         self.elektro_status_lbl.setWordWrap(True)
@@ -112,6 +143,7 @@ class ComponentLensSettingsDialog(QDialog):
         form_inv.addRow(self.keep_panel_chk)
         form_inv.addRow("Yerel API Portu:", self.api_port_spin)
         form_inv.addRow("Elektro Sunucu URL:", self.inv_url_edit)
+        form_inv.addRow("Eşleştirme Anahtarı:", tok_row)
         form_inv.addRow(self.elektro_test_btn, self.elektro_status_lbl)
         root.addWidget(gb_inv)
 
@@ -125,6 +157,17 @@ class ComponentLensSettingsDialog(QDialog):
         btns.addWidget(self.save_btn)
         root.addLayout(btns)
 
+        self.inv_show_token_chk.toggled.connect(
+            lambda show: self.inv_token_edit.setEchoMode(
+                QLineEdit.EchoMode.Normal if show else QLineEdit.EchoMode.Password
+            )
+        )
+        self.inv_url_edit.textChanged.connect(
+            lambda txt: apply_elektro_pairing_input(txt, self.inv_url_edit, self.inv_token_edit)
+        )
+        self.inv_token_edit.textChanged.connect(
+            lambda txt: apply_elektro_pairing_input(txt, self.inv_url_edit, self.inv_token_edit)
+        )
         self.test_btn.clicked.connect(self._run_connection_test)
         self.elektro_test_btn.clicked.connect(self._run_elektro_test)
         self.cancel_btn.clicked.connect(self.reject)
@@ -164,8 +207,14 @@ class ComponentLensSettingsDialog(QDialog):
             self.model_combo.blockSignals(False)
 
     def _run_elektro_test(self) -> None:
+        apply_elektro_pairing_input(
+            self.inv_url_edit.text(), self.inv_url_edit, self.inv_token_edit
+        ) or apply_elektro_pairing_input(
+            self.inv_token_edit.text(), self.inv_url_edit, self.inv_token_edit
+        )
         url = self.inv_url_edit.text().strip() or "http://127.0.0.1:8765"
-        res = ElektroClient(base_url=url, timeout_sec=2.5).test_status()
+        token = self.inv_token_edit.text().strip()
+        res = ElektroClient(base_url=url, timeout_sec=2.5, access_token=token).test_status()
         ok = bool(res.get("ok"))
         self.elektro_status_lbl.setText(str(res.get("message", "")))
         self.elektro_status_lbl.setStyleSheet(
@@ -184,6 +233,7 @@ class ComponentLensSettingsDialog(QDialog):
         self._cfg.keep_panel_open_after_exit = self.keep_panel_chk.isChecked()
         self._cfg.api_port = int(self.api_port_spin.value())
         self._cfg.inventory_endpoint_url = self.inv_url_edit.text().strip()
+        self._cfg.inventory_api_token = self.inv_token_edit.text().strip()
         self.accept()
 
     def updated_config(self) -> ComponentLensConfig:

@@ -3,12 +3,40 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import base64
 import json
 import re
 from typing import Any, Optional
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+ELEKTRO_PAIR_PREFIX = "elektro-pair:"
+ELEKTRO_TOKEN_HEADER = "x-elektro-token"
+
+
+def parse_elektro_pairing_code(raw: str) -> Optional[tuple[str, str]]:
+    """Decode an `elektro-pair:...` payload into `(url, token)`, or return None."""
+    trimmed = str(raw or "").strip()
+    if not trimmed.startswith(ELEKTRO_PAIR_PREFIX):
+        return None
+    encoded = trimmed[len(ELEKTRO_PAIR_PREFIX) :].strip()
+    if not encoded:
+        return None
+    try:
+        padded = encoded + "=" * (-len(encoded) % 4)
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        obj = json.loads(decoded)
+        if not isinstance(obj, dict):
+            return None
+        url = str(obj.get("url") or "").strip().rstrip("/")
+        token = str(obj.get("token") or "").strip()
+        if not url or not token:
+            return None
+        return url, token
+    except Exception:
+        return None
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -96,9 +124,11 @@ class ElektroClient:
         self,
         base_url: str = "http://127.0.0.1:8765",
         timeout_sec: float = 2.5,
+        access_token: str = "",
     ) -> None:
         self.base_url = str(base_url or "").strip().rstrip("/")
         self.timeout_sec = max(0.8, float(timeout_sec or 2.5))
+        self.access_token = str(access_token or "").strip()
 
     def _request_json(
         self,
@@ -111,14 +141,18 @@ class ElektroClient:
             raise ValueError("Elektro sunucu adresi tanımlı değil.")
         url = f"{self.base_url}{path}"
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-        headers = {"Content-Type": "application/json; charset=utf-8"} if payload is not None else {}
+        headers: dict[str, str] = {}
+        if payload is not None:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        if self.access_token:
+            headers[ELEKTRO_TOKEN_HEADER] = self.access_token
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         with urllib.request.urlopen(req, timeout=timeout or self.timeout_sec) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return json.loads(raw) if raw.strip() else {}
 
     def test_status(self) -> dict[str, Any]:
-        """Check GET /api/status on Elektro WifiSyncServer."""
+        """Check GET /api/status and verify token auth if Elektro requires pairing."""
         if not self.base_url:
             return {"ok": False, "message": "Elektro sunucu URL boş."}
         try:
@@ -126,8 +160,38 @@ class ElektroClient:
             dev = str(data.get("deviceName") or "Elektro")
             cnt = int(data.get("productCount") or 0)
             tot = _safe_float(data.get("totalStock"), 0.0)
+            auth_required = bool(data.get("authRequired"))
+            if auth_required:
+                if not self.access_token:
+                    return {
+                        "ok": False,
+                        "auth_required": True,
+                        "message": f"{dev} bulundu ({cnt} ürün), ancak eşleştirme anahtarı girilmemiş.",
+                        "device_name": dev,
+                        "product_count": cnt,
+                        "total_stock": tot,
+                    }
+                try:
+                    self._request_json(
+                        "GET",
+                        "/api/stock/search?q=",
+                        timeout=min(3.0, self.timeout_sec),
+                    )
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 401:
+                        return {
+                            "ok": False,
+                            "auth_required": True,
+                            "message": f"{dev} eşleştirme anahtarı geçersiz (HTTP 401).",
+                            "device_name": dev,
+                            "product_count": cnt,
+                            "total_stock": tot,
+                        }
+                    if exc.code != 404:
+                        raise
             return {
                 "ok": True,
+                "auth_required": auth_required,
                 "message": f"{dev} bağlı ({cnt} ürün, {tot:g} toplam stok)",
                 "device_name": dev,
                 "product_count": cnt,
@@ -196,6 +260,15 @@ class ElektroClient:
             }
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace").strip()[:160]
+            if exc.code == 401:
+                return {
+                    "ok": False,
+                    "online": True,
+                    "route_missing": False,
+                    "exact": [],
+                    "equivalents": [],
+                    "error": "Elektro eşleştirme anahtarı eksik veya geçersiz (HTTP 401).",
+                }
             if exc.code == 404:
                 return {
                     "ok": False,
@@ -233,6 +306,8 @@ class ElektroClient:
     @staticmethod
     def _format_http_error(exc: urllib.error.HTTPError, route: str) -> str:
         body = exc.read().decode("utf-8", errors="replace").strip()[:200]
+        if exc.code == 401:
+            return "Elektro eşleştirme anahtarı eksik veya geçersiz (HTTP 401)."
         if exc.code == 404 and "route not found" in body.lower():
             return f"Elektro bağlı ama eski derleme ({route} yok) — Elektro'yu yeniden derleyip başlatın."
         return f"Elektro HTTP {exc.code}: {body}"

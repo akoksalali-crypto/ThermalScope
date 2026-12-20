@@ -38,6 +38,12 @@ class CompositeState:
     digital_zoom: float = 1.0
     pan_norm_x: float = 0.5
     pan_norm_y: float = 0.5
+    thermal_zoom: float = 1.0
+    thermal_pan_nx: float = 0.5
+    thermal_pan_ny: float = 0.5
+    sync_zoom: bool = False
+    swap_panels: bool = False
+    split_ratio: float = 0.5
     pip_rect_norm: list[float] = field(default_factory=lambda: [0.66, 0.62, 0.31, 0.34])
 
     opacity: float = 0.55
@@ -76,6 +82,7 @@ class CompositeState:
     thermal_flip_h: bool = False
     thermal_flip_v: bool = False
     thermal_rotation: int = 0
+    thermal_aspect_mode: str = "fit"
     colorbar_enabled: bool = True
     span_lock_enabled: bool = False
     span_min_c: float = 20.0
@@ -111,6 +118,13 @@ class CompositeMeta:
     composed_bgr: np.ndarray
     target_temp_c: Optional[float] = None
     reticle_canvas_px: Optional[tuple[int, int]] = None
+    thermal_dst_rect: Optional[tuple[int, int, int, int]] = None
+    thermal_zoom: float = 1.0
+    micro_dst_rect: Optional[tuple[int, int, int, int]] = None
+    swap_panels: bool = False
+    split_ratio: float = 0.5
+    split_divider_x: Optional[int] = None
+    panel_drag_handles: list[tuple[str, tuple[int, int, int, int]]] = field(default_factory=list)
 
 
 class PeakHoldTracker:
@@ -218,21 +232,20 @@ def _draw_pill_label(
     bg_color: tuple[int, int, int],
     fg_color: tuple[int, int, int] = (255, 255, 255),
     font_scale: float = 0.5,
-) -> None:
+) -> tuple[int, int, int, int]:
     font = cv2.FONT_HERSHEY_SIMPLEX
     thickness = 1
     (tw, th), baseline = cv2.getTextSize(text, font, font_scale, thickness)
     h, w = img.shape[:2]
     px = max(4, min(org[0], w - tw - 12))
     py = max(th + 8, min(org[1], h - 6))
-    cv2.rectangle(
-        img,
-        (px - 4, py - th - 5),
-        (px + tw + 5, py + baseline + 3),
-        bg_color,
-        -1,
-    )
+    x0 = px - 4
+    y0 = py - th - 5
+    x1 = px + tw + 5
+    y1 = py + baseline + 3
+    cv2.rectangle(img, (x0, y0), (x1, y1), bg_color, -1)
     cv2.putText(img, text, (px, py), font, font_scale, fg_color, thickness, cv2.LINE_AA)
+    return (x0, y0, x1 - x0, y1 - y0)
 
 
 def _draw_crosshair(
@@ -483,18 +496,24 @@ class CompositorEngine:
     """Stateless high-speed thermal-optical compositor with Smart 4K ROI zooming."""
 
     @staticmethod
-    def _crop_and_resize_microscope(
-        micro_bgr: np.ndarray,
+    def _compute_aspect_crop_and_dst(
+        src_w: int,
+        src_h: int,
+        dst_w: int,
+        dst_h: int,
         zoom: float,
         pan_nx: float,
         pan_ny: float,
-        dst_w: int,
-        dst_h: int,
         aspect_mode: str = "fit",
-    ) -> tuple[np.ndarray, tuple[int, int, int, int], tuple[int, int, int, int]]:
-        src_h, src_w = micro_bgr.shape[:2]
+        *,
+        min_cw: int = 32,
+        min_ch: int = 18,
+    ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+        """Compute `(crop_rect, dst_rect)` for fit/fill/stretch aspect modes with zoom & pan."""
         z = max(1.0, min(8.0, float(zoom)))
-        mode = str(aspect_mode or "fit").lower()
+        mode = str(aspect_mode or "fit").strip().lower()
+        if mode not in ("fit", "fill", "stretch"):
+            mode = "fit"
 
         if mode == "fill":
             src_ar = src_w / float(max(1, src_h))
@@ -505,35 +524,224 @@ class CompositorEngine:
             else:
                 base_w = float(src_w)
                 base_h = base_w / dst_ar
-            cw = max(32, min(src_w, int(round(base_w / z))))
-            ch = max(18, min(src_h, int(round(base_h / z))))
+            cw = max(min_cw, min(src_w, int(round(base_w / z))))
+            ch = max(min_ch, min(src_h, int(round(base_h / z))))
+            dst_rect = (0, 0, dst_w, dst_h)
         else:
-            cw = max(32, int(round(src_w / z)))
-            ch = max(18, int(round(src_h / z)))
+            cw = max(min_cw, min(src_w, int(round(src_w / z))))
+            ch = max(min_ch, min(src_h, int(round(src_h / z))))
+            if mode == "stretch":
+                dst_rect = (0, 0, dst_w, dst_h)
+            else:
+                scale = min(dst_w / float(max(1, cw)), dst_h / float(max(1, ch)))
+                nw = max(1, min(dst_w, int(round(cw * scale))))
+                nh = max(1, min(dst_h, int(round(ch * scale))))
+                ox = (dst_w - nw) // 2
+                oy = (dst_h - nh) // 2
+                dst_rect = (ox, oy, nw, nh)
 
         cx = float(np.clip(pan_nx, 0.0, 1.0)) * src_w
         cy = float(np.clip(pan_ny, 0.0, 1.0)) * src_h
         x0 = int(round(np.clip(cx - cw * 0.5, 0, max(0, src_w - cw))))
         y0 = int(round(np.clip(cy - ch * 0.5, 0, max(0, src_h - ch))))
+        return (x0, y0, cw, ch), dst_rect
 
+    @classmethod
+    def _crop_and_resize_microscope(
+        cls,
+        micro_bgr: np.ndarray,
+        zoom: float,
+        pan_nx: float,
+        pan_ny: float,
+        dst_w: int,
+        dst_h: int,
+        aspect_mode: str = "fit",
+    ) -> tuple[np.ndarray, tuple[int, int, int, int], tuple[int, int, int, int]]:
+        src_h, src_w = micro_bgr.shape[:2]
+        z = max(1.0, min(8.0, float(zoom)))
+        crop_rect, dst_rect = cls._compute_aspect_crop_and_dst(
+            src_w, src_h, dst_w, dst_h, z, pan_nx, pan_ny, aspect_mode, min_cw=32, min_ch=18
+        )
+        x0, y0, cw, ch = crop_rect
+        ox, oy, nw, nh = dst_rect
         crop = micro_bgr[y0 : y0 + ch, x0 : x0 + cw]
-
-        if mode in ("fill", "stretch"):
-            interp = cv2.INTER_LINEAR if (z > 1.5 or dst_w > cw or dst_h > ch) else cv2.INTER_AREA
-            view = cv2.resize(crop, (dst_w, dst_h), interpolation=interp)
-            return view, (x0, y0, cw, ch), (0, 0, dst_w, dst_h)
-
-        # Default "fit": preserve source aspect ratio with letterbox/pillarbox
-        scale = min(dst_w / float(cw), dst_h / float(ch))
-        nw = max(1, min(dst_w, int(round(cw * scale))))
-        nh = max(1, min(dst_h, int(round(ch * scale))))
-        ox = (dst_w - nw) // 2
-        oy = (dst_h - nh) // 2
         interp = cv2.INTER_LINEAR if (z > 1.5 or nw > cw or nh > ch) else cv2.INTER_AREA
         resized = cv2.resize(crop, (nw, nh), interpolation=interp)
+        if ox == 0 and oy == 0 and nw == dst_w and nh == dst_h:
+            return resized, crop_rect, dst_rect
         view = np.zeros((dst_h, dst_w, 3), dtype=np.uint8)
         view[oy : oy + nh, ox : ox + nw] = resized
-        return view, (x0, y0, cw, ch), (ox, oy, nw, nh)
+        return view, crop_rect, dst_rect
+
+    @classmethod
+    def _crop_and_resize_thermal(
+        cls,
+        th_colored: np.ndarray,
+        th_temp_c: Optional[np.ndarray],
+        zoom: float,
+        pan_nx: float,
+        pan_ny: float,
+        dst_w: int,
+        dst_h: int,
+        aspect_mode: str = "fit",
+    ) -> tuple[
+        np.ndarray,
+        Optional[np.ndarray],
+        tuple[int, int, int, int],
+        tuple[int, int, int, int],
+    ]:
+        """Apply digital zoom, pan crop, and aspect mode to thermal colormap and temperature matrix."""
+        th_h, th_w = th_colored.shape[:2]
+        crop_rect, dst_rect = cls._compute_aspect_crop_and_dst(
+            th_w, th_h, dst_w, dst_h, zoom, pan_nx, pan_ny, aspect_mode, min_cw=16, min_ch=12
+        )
+        x0, y0, cw, ch = crop_rect
+        _, _, nw, nh = dst_rect
+
+        th_crop = th_colored[y0 : y0 + ch, x0 : x0 + cw]
+        th_resized = cv2.resize(th_crop, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        temp_resized: Optional[np.ndarray] = None
+        if th_temp_c is not None:
+            temp_crop = th_temp_c[y0 : y0 + ch, x0 : x0 + cw]
+            temp_resized = cv2.resize(temp_crop, (nw, nh), interpolation=cv2.INTER_NEAREST)
+
+        return th_resized, temp_resized, crop_rect, dst_rect
+
+    @staticmethod
+    def _micro_grid_spacing_px(
+        state: CompositeState,
+        src_w: int,
+        crop_rect: Optional[tuple[int, int, int, int]],
+        dst_rect: Optional[tuple[int, int, int, int]],
+        fallback_ref_w: int,
+    ) -> tuple[float, float]:
+        if crop_rect is None or dst_rect is None:
+            sp = MetricRuler.grid_spacing_px(
+                state.grid_spacing_mm, state.ruler, fallback_ref_w, state.digital_zoom
+            )
+            return sp, sp
+        px_per_mm_src = MetricRuler.effective_px_per_mm(state.ruler, src_w, 1.0)
+        _, _, cw, ch = crop_rect
+        _, _, nw, nh = dst_rect
+        return (
+            max(0.1, float(state.grid_spacing_mm) * px_per_mm_src * (float(nw) / float(max(1, cw)))),
+            max(0.1, float(state.grid_spacing_mm) * px_per_mm_src * (float(nh) / float(max(1, ch)))),
+        )
+
+    @staticmethod
+    def _thermal_grid_spacing_px(
+        state: CompositeState,
+        src_w: int,
+        src_h: int,
+        th_w: int,
+        th_h: int,
+        crop_rect: Optional[tuple[int, int, int, int]],
+        dst_rect: Optional[tuple[int, int, int, int]],
+    ) -> tuple[float, float]:
+        """Compute physical X/Y mm-grid spacings in screen pixels for the thermal camera."""
+        micro_px_per_mm = MetricRuler.effective_px_per_mm(state.ruler, src_w, 1.0)
+        mat = ThermalAligner.compute_transform_matrix(
+            max(1, th_w), max(1, th_h), max(1, src_w), max(1, src_h), state.alignment
+        )
+        cx, cy = th_w * 0.5, th_h * 0.5
+        pts = np.array(
+            [[cx, cy], [cx + 1.0, cy], [cx, cy + 1.0]], dtype=np.float64
+        ).reshape(-1, 1, 2)
+        warped = cv2.perspectiveTransform(pts, mat).reshape(-1, 2)
+        sx_m = float(np.hypot(warped[1, 0] - warped[0, 0], warped[1, 1] - warped[0, 1]))
+        sy_m = float(np.hypot(warped[2, 0] - warped[0, 0], warped[2, 1] - warped[0, 1]))
+        micro_px_per_th_px = max(0.05, 0.5 * (sx_m + sy_m))
+        th_src_px_per_mm = micro_px_per_mm / micro_px_per_th_px
+        cw = crop_rect[2] if crop_rect is not None else max(1, th_w)
+        ch = crop_rect[3] if crop_rect is not None else max(1, th_h)
+        nw = dst_rect[2] if dst_rect is not None else max(1, cw)
+        nh = dst_rect[3] if dst_rect is not None else max(1, ch)
+        return (
+            max(0.1, float(state.grid_spacing_mm) * th_src_px_per_mm * (float(nw) / float(max(1, cw)))),
+            max(0.1, float(state.grid_spacing_mm) * th_src_px_per_mm * (float(nh) / float(max(1, ch)))),
+        )
+
+    @staticmethod
+    def _draw_region_grid(
+        canvas: np.ndarray,
+        dst_rect: Optional[tuple[int, int, int, int]],
+        spacing_x_px: float,
+        spacing_y_px: Optional[float] = None,
+        crop_rect: Optional[tuple[int, int, int, int]] = None,
+        *,
+        major_every: int = 5,
+    ) -> None:
+        """Draw world-anchored major/minor mm grid strictly clipped to dst_rect."""
+        if dst_rect is None:
+            return
+        sp_x = float(spacing_x_px)
+        sp_y = float(spacing_x_px if spacing_y_px is None else spacing_y_px)
+        ch_c, cw_c = canvas.shape[:2]
+        ox, oy, nw, nh = dst_rect
+        x_start = max(0, int(ox))
+        y_start = max(0, int(oy))
+        x_end = min(cw_c, int(ox + nw))
+        y_end = min(ch_c, int(oy + nh))
+        rw = x_end - x_start
+        rh = y_end - y_start
+        if rw < 8 or rh < 8 or sp_x <= 0.0 or sp_y <= 0.0:
+            return
+
+        draw_minor_x = sp_x >= 6.0
+        draw_minor_y = sp_y >= 6.0
+        major_step_x = sp_x * max(2, int(major_every))
+        major_step_y = sp_y * max(2, int(major_every))
+        if (not draw_minor_x and major_step_x < 8.0) or (not draw_minor_y and major_step_y < 8.0):
+            return
+
+        if crop_rect is not None:
+            cx0, cy0, cw_src, ch_src = crop_rect
+            world_ox = float(cx0) * (float(nw) / float(max(1, cw_src)))
+            world_oy = float(cy0) * (float(nh) / float(max(1, ch_src)))
+        else:
+            world_ox = 0.0
+            world_oy = 0.0
+
+        roi = canvas[y_start:y_end, x_start:x_end]
+        minor_layer = roi.copy()
+        major_layer = roi.copy()
+        has_minor = False
+        has_major = False
+
+        # Vertical grid lines
+        k_min = int(math.ceil(world_ox / sp_x))
+        k_max = int(math.floor((world_ox + float(rw - 1)) / sp_x))
+        for k in range(k_min, k_max + 1):
+            lx = int(round(float(k) * sp_x - world_ox))
+            if not (0 <= lx < rw):
+                continue
+            if major_every > 1 and (k % major_every == 0):
+                cv2.line(major_layer, (lx, 0), (lx, rh - 1), (150, 245, 255), 1)
+                has_major = True
+            elif draw_minor_x:
+                cv2.line(minor_layer, (lx, 0), (lx, rh - 1), (70, 200, 215), 1)
+                has_minor = True
+
+        # Horizontal grid lines
+        k_min_y = int(math.ceil(world_oy / sp_y))
+        k_max_y = int(math.floor((world_oy + float(rh - 1)) / sp_y))
+        for k in range(k_min_y, k_max_y + 1):
+            ly = int(round(float(k) * sp_y - world_oy))
+            if not (0 <= ly < rh):
+                continue
+            if major_every > 1 and (k % major_every == 0):
+                cv2.line(major_layer, (0, ly), (rw - 1, ly), (150, 245, 255), 1)
+                has_major = True
+            elif draw_minor_y:
+                cv2.line(minor_layer, (0, ly), (rw - 1, ly), (70, 200, 215), 1)
+                has_minor = True
+
+        blended = roi
+        if has_minor:
+            blended = cv2.addWeighted(blended, 0.82, minor_layer, 0.18, 0.0)
+        if has_major:
+            blended = cv2.addWeighted(blended, 0.65, major_layer, 0.35, 0.0)
+        canvas[y_start:y_end, x_start:x_end] = blended
 
     @staticmethod
     def _compose_view_alignment_matrix(
@@ -666,9 +874,19 @@ class CompositorEngine:
         ruler_ref_w = cw_out
         micro_crop_rect: Optional[tuple[int, int, int, int]] = None
         micro_dst_rect: Optional[tuple[int, int, int, int]] = None
+        micro_meta_dst_rect: Optional[tuple[int, int, int, int]] = None
+        left_ref_crop_rect: Optional[tuple[int, int, int, int]] = None
+        left_ref_dst_rect: Optional[tuple[int, int, int, int]] = None
         th_crop_rect: Optional[tuple[int, int, int, int]] = None
         th_dst_rect: Optional[tuple[int, int, int, int]] = None
         split_th_rect: Optional[tuple[int, int, int, int]] = None
+        pip_th_dst_rect: Optional[tuple[int, int, int, int]] = None
+        swap_panels = bool(state.swap_panels)
+        split_ratio = max(0.30, min(0.70, float(state.split_ratio)))
+        split_divider_x: Optional[int] = None
+        split_micro_bounds: tuple[int, int] = (0, cw_out)
+        split_therm_bounds: tuple[int, int] = (0, cw_out)
+        panel_drag_handles: list[tuple[str, tuple[int, int, int, int]]] = []
 
         mode = state.display_mode
 
@@ -682,37 +900,26 @@ class CompositorEngine:
                 ch_out,
                 state.micro_aspect_mode,
             )
+            micro_meta_dst_rect = micro_dst_rect
             ruler_ref_w = micro_dst_rect[2]
 
         elif mode == DisplayMode.THERMAL_ONLY:
             if th_colored is not None and th_frame is not None:
-                th_h, th_w = th_colored.shape[:2]
-                scale = min(cw_out / float(th_w), ch_out / float(th_h))
-                nw = max(1, int(round(th_w * scale)))
-                nh = max(1, int(round(th_h * scale)))
-                ox = (cw_out - nw) // 2
-                oy = (ch_out - nh) // 2
-
-                z = max(1.0, min(8.0, float(state.digital_zoom)))
-                cw = max(16, int(round(th_w / z)))
-                ch = max(12, int(round(th_h / z)))
-                cx = float(np.clip(state.pan_norm_x, 0.0, 1.0)) * th_w
-                cy = float(np.clip(state.pan_norm_y, 0.0, 1.0)) * th_h
-                x0 = int(round(np.clip(cx - cw * 0.5, 0, max(0, th_w - cw))))
-                y0 = int(round(np.clip(cy - ch * 0.5, 0, max(0, th_h - ch))))
-                th_crop_rect = (x0, y0, cw, ch)
-                th_dst_rect = (ox, oy, nw, nh)
-
-                th_crop = th_colored[y0 : y0 + ch, x0 : x0 + cw]
-                canvas[oy : oy + nh, ox : ox + nw] = cv2.resize(
-                    th_crop, (nw, nh), interpolation=cv2.INTER_LINEAR
+                th_res, temp_res, th_crop_rect, th_dst_rect = cls._crop_and_resize_thermal(
+                    th_colored,
+                    th_frame.temp_c,
+                    state.thermal_zoom,
+                    state.thermal_pan_nx,
+                    state.thermal_pan_ny,
+                    cw_out,
+                    ch_out,
+                    state.thermal_aspect_mode,
                 )
-                if th_frame.temp_c is not None:
+                ox, oy, nw, nh = th_dst_rect
+                canvas[oy : oy + nh, ox : ox + nw] = th_res
+                if temp_res is not None:
                     temp_canvas = np.full((ch_out, cw_out), np.nan, dtype=np.float32)
-                    temp_crop = th_frame.temp_c[y0 : y0 + ch, x0 : x0 + cw]
-                    temp_canvas[oy : oy + nh, ox : ox + nw] = cv2.resize(
-                        temp_crop, (nw, nh), interpolation=cv2.INTER_NEAREST
-                    )
+                    temp_canvas[oy : oy + nh, ox : ox + nw] = temp_res
             elif state.thermal_disconnected_msg:
                 canvas = _render_waiting_panel(
                     cw_out,
@@ -733,7 +940,7 @@ class CompositorEngine:
                     ref_src = _apply_rotate(ref_src, state.micro_rotation)
             else:
                 ref_src = micro_bgr
-            left_view, _, _ = cls._crop_and_resize_microscope(
+            left_view, left_ref_crop_rect, left_ref_dst_rect = cls._crop_and_resize_microscope(
                 ref_src,
                 state.digital_zoom,
                 state.pan_norm_x,
@@ -753,6 +960,12 @@ class CompositorEngine:
             )
             canvas[:, :half_w] = left_view
             canvas[:, half_w:] = right_view
+            micro_meta_dst_rect = (
+                half_w + micro_dst_rect[0],
+                micro_dst_rect[1],
+                micro_dst_rect[2],
+                micro_dst_rect[3],
+            )
             cv2.line(canvas, (half_w, 0), (half_w, ch_out), (245, 158, 11), 2)
             _draw_pill_label(
                 canvas,
@@ -765,32 +978,57 @@ class CompositorEngine:
             ruler_ref_w = micro_dst_rect[2]
 
         elif mode == DisplayMode.SPLIT_SCREEN:
-            half_w = cw_out // 2
-            right_w = cw_out - half_w
-            left_view, micro_crop_rect, micro_dst_rect = cls._crop_and_resize_microscope(
+            left_w = max(120, min(cw_out - 120, int(round(cw_out * split_ratio))))
+            right_w = cw_out - left_w
+            split_divider_x = left_w
+            if swap_panels:
+                therm_x, therm_w = 0, left_w
+                micro_x, micro_w = left_w, right_w
+            else:
+                micro_x, micro_w = 0, left_w
+                therm_x, therm_w = left_w, right_w
+            split_micro_bounds = (micro_x, micro_x + micro_w)
+            split_therm_bounds = (therm_x, therm_x + therm_w)
+
+            micro_view, micro_crop_rect, local_micro_dst = cls._crop_and_resize_microscope(
                 micro_bgr,
                 state.digital_zoom,
                 state.pan_norm_x,
                 state.pan_norm_y,
-                half_w,
+                micro_w,
                 ch_out,
                 state.micro_aspect_mode,
             )
-            canvas[:, :half_w] = left_view
+            canvas[:, micro_x : micro_x + micro_w] = micro_view
+            micro_dst_rect = (
+                micro_x + local_micro_dst[0],
+                local_micro_dst[1],
+                local_micro_dst[2],
+                local_micro_dst[3],
+            )
+            micro_meta_dst_rect = micro_dst_rect
             ruler_ref_w = micro_dst_rect[2]
 
             if th_colored is not None and th_frame is not None:
-                th_h, th_w = th_colored.shape[:2]
-                scale = min(right_w / float(th_w), ch_out / float(th_h))
-                nw = max(1, int(round(th_w * scale)))
-                nh = max(1, int(round(th_h * scale)))
-                ox = half_w + (right_w - nw) // 2
-                oy = (ch_out - nh) // 2
+                th_res, temp_res, th_crop_rect, local_th_dst = cls._crop_and_resize_thermal(
+                    th_colored,
+                    th_frame.temp_c,
+                    state.thermal_zoom,
+                    state.thermal_pan_nx,
+                    state.thermal_pan_ny,
+                    therm_w,
+                    ch_out,
+                    state.thermal_aspect_mode,
+                )
+                ox = therm_x + local_th_dst[0]
+                oy = local_th_dst[1]
+                nw = local_th_dst[2]
+                nh = local_th_dst[3]
                 split_th_rect = (ox, oy, nw, nh)
+                th_dst_rect = split_th_rect
 
-                th_res = cv2.resize(th_colored, (nw, nh), interpolation=cv2.INTER_LINEAR)
                 if state.msx_enabled:
-                    edges = _extract_msx_edges(cv2.resize(left_view, (nw, nh)))
+                    edges = _extract_msx_edges(cv2.resize(micro_view, (nw, nh)))
                     edge_mask = edges > 0
                     th_res[edge_mask] = np.clip(
                         th_res[edge_mask].astype(np.int16)
@@ -800,35 +1038,24 @@ class CompositorEngine:
                     ).astype(np.uint8)
                 canvas[oy : oy + nh, ox : ox + nw] = th_res
 
-                if th_frame.temp_c is not None:
+                if temp_res is not None:
                     temp_canvas = np.full((ch_out, cw_out), np.nan, dtype=np.float32)
-                    temp_res = cv2.resize(
-                        th_frame.temp_c, (nw, nh), interpolation=cv2.INTER_NEAREST
-                    )
                     temp_canvas[oy : oy + nh, ox : ox + nw] = temp_res
             elif state.thermal_disconnected_msg:
-                canvas[:, half_w:] = _render_waiting_panel(
-                    right_w,
+                canvas[:, therm_x : therm_x + therm_w] = _render_waiting_panel(
+                    therm_w,
                     ch_out,
                     "TERMAL KAMERA (P2 PRO)",
                     state.thermal_disconnected_msg,
                 )
 
-            cv2.line(canvas, (half_w, 0), (half_w, ch_out), (55, 65, 81), 2)
-            _draw_pill_label(canvas, "4K MİKROSKOP", (14, 28), (30, 35, 42))
-            _draw_pill_label(canvas, "TERMAL P2 PRO", (half_w + 14, 28), (30, 35, 42))
+            cv2.line(canvas, (left_w, 0), (left_w, ch_out), (55, 65, 81), 2)
+            cv2.line(canvas, (left_w, ch_out // 2 - 18), (left_w, ch_out // 2 + 18), (6, 182, 212), 4)
+            m_badge = _draw_pill_label(canvas, ":: 4K MIKROSKOP", (micro_x + 14, 28), (30, 35, 42))
+            t_badge = _draw_pill_label(canvas, ":: TERMAL P2 PRO", (therm_x + 14, 28), (30, 35, 42))
+            panel_drag_handles = [("micro", m_badge), ("thermal", t_badge)]
 
         elif mode == DisplayMode.PIP:
-            canvas, micro_crop_rect, micro_dst_rect = cls._crop_and_resize_microscope(
-                micro_bgr,
-                state.digital_zoom,
-                state.pan_norm_x,
-                state.pan_norm_y,
-                cw_out,
-                ch_out,
-                state.micro_aspect_mode,
-            )
-            ruler_ref_w = micro_dst_rect[2]
             rx, ry, rw, rh = state.pip_rect_norm
             pw = max(120, min(cw_out - 20, int(round(rw * cw_out))))
             ph = max(90, min(ch_out - 20, int(round(rh * ch_out))))
@@ -836,28 +1063,134 @@ class CompositorEngine:
             py = max(8, min(ch_out - ph - 8, int(round(ry * ch_out))))
             pip_rect_px = (px, py, pw, ph)
 
-            if th_colored is not None and th_frame is not None:
-                th_pip = cv2.resize(th_colored, (pw, ph), interpolation=cv2.INTER_LINEAR)
-                if state.msx_enabled:
-                    micro_roi = canvas[py : py + ph, px : px + pw]
-                    edges = _extract_msx_edges(micro_roi)
-                    em = edges > 0
-                    th_pip[em] = np.clip(
-                        th_pip[em].astype(np.int16) + int(180 * state.msx_strength),
-                        0,
-                        255,
-                    ).astype(np.uint8)
-                canvas[py : py + ph, px : px + pw] = th_pip
-
-                if th_frame.temp_c is not None:
-                    temp_canvas = np.full((ch_out, cw_out), np.nan, dtype=np.float32)
-                    temp_canvas[py : py + ph, px : px + pw] = cv2.resize(
-                        th_frame.temp_c, (pw, ph), interpolation=cv2.INTER_NEAREST
-                    )
-            elif state.thermal_disconnected_msg:
-                canvas[py : py + ph, px : px + pw] = _render_waiting_panel(
-                    pw, ph, "TERMAL P2 PRO", state.thermal_disconnected_msg
+            if not swap_panels:
+                canvas, micro_crop_rect, micro_dst_rect = cls._crop_and_resize_microscope(
+                    micro_bgr,
+                    state.digital_zoom,
+                    state.pan_norm_x,
+                    state.pan_norm_y,
+                    cw_out,
+                    ch_out,
+                    state.micro_aspect_mode,
                 )
+                micro_meta_dst_rect = micro_dst_rect
+                ruler_ref_w = micro_dst_rect[2]
+
+                # Draw 4K grid BEFORE compositing PiP box so 4K grid never bleeds onto PiP
+                if state.grid_enabled:
+                    m_spx, m_spy = cls._micro_grid_spacing_px(
+                        state, src_w, micro_crop_rect, micro_dst_rect, ruler_ref_w
+                    )
+                    cls._draw_region_grid(canvas, micro_dst_rect, m_spx, m_spy, micro_crop_rect)
+
+                pip_th_dst_rect = pip_rect_px
+                if th_colored is not None and th_frame is not None:
+                    th_pip, temp_pip, th_crop_rect, local_pip_dst = cls._crop_and_resize_thermal(
+                        th_colored,
+                        th_frame.temp_c,
+                        state.thermal_zoom,
+                        state.thermal_pan_nx,
+                        state.thermal_pan_ny,
+                        pw,
+                        ph,
+                        state.thermal_aspect_mode,
+                    )
+                    lox, loy, lnw, lnh = local_pip_dst
+                    dx = px + lox
+                    dy = py + loy
+                    pip_th_dst_rect = (dx, dy, lnw, lnh)
+                    th_dst_rect = pip_th_dst_rect
+
+                    if lnw < pw or lnh < ph:
+                        canvas[py : py + ph, px : px + pw] = 0
+                    if state.msx_enabled:
+                        micro_roi = canvas[dy : dy + lnh, dx : dx + lnw]
+                        edges = _extract_msx_edges(micro_roi)
+                        em = edges > 0
+                        th_pip[em] = np.clip(
+                            th_pip[em].astype(np.int16) + int(180 * state.msx_strength),
+                            0,
+                            255,
+                        ).astype(np.uint8)
+                    canvas[dy : dy + lnh, dx : dx + lnw] = th_pip
+
+                    if temp_pip is not None:
+                        temp_canvas = np.full((ch_out, cw_out), np.nan, dtype=np.float32)
+                        temp_canvas[dy : dy + lnh, dx : dx + lnw] = temp_pip
+                elif state.thermal_disconnected_msg:
+                    canvas[py : py + ph, px : px + pw] = _render_waiting_panel(
+                        pw, ph, "TERMAL P2 PRO", state.thermal_disconnected_msg
+                    )
+
+                if state.grid_enabled and th_colored is not None:
+                    th_h, th_w = th_colored.shape[:2]
+                    th_spx, th_spy = cls._thermal_grid_spacing_px(
+                        state, src_w, src_h, th_w, th_h, th_crop_rect, pip_th_dst_rect
+                    )
+                    cls._draw_region_grid(canvas, pip_th_dst_rect, th_spx, th_spy, th_crop_rect)
+
+                bg_badge = _draw_pill_label(canvas, ":: 4K MIKROSKOP", (14, 28), (30, 35, 42))
+                pip_badge = _draw_pill_label(canvas, ":: TERMAL", (px + 8, py + 22), (25, 32, 42))
+                panel_drag_handles = [("micro", bg_badge), ("thermal", pip_badge)]
+            else:
+                # Swapped PiP: Thermal is full background, 4K Microscope is inside PiP
+                if th_colored is not None and th_frame is not None:
+                    th_bg, temp_bg, th_crop_rect, th_dst_rect = cls._crop_and_resize_thermal(
+                        th_colored,
+                        th_frame.temp_c,
+                        state.thermal_zoom,
+                        state.thermal_pan_nx,
+                        state.thermal_pan_ny,
+                        cw_out,
+                        ch_out,
+                        state.thermal_aspect_mode,
+                    )
+                    ox, oy, nw, nh = th_dst_rect
+                    canvas[oy : oy + nh, ox : ox + nw] = th_bg
+                    if temp_bg is not None:
+                        temp_canvas = np.full((ch_out, cw_out), np.nan, dtype=np.float32)
+                        temp_canvas[oy : oy + nh, ox : ox + nw] = temp_bg
+                        temp_canvas[py : py + ph, px : px + pw] = np.nan
+                    if state.grid_enabled:
+                        th_h, th_w = th_colored.shape[:2]
+                        th_spx, th_spy = cls._thermal_grid_spacing_px(
+                            state, src_w, src_h, th_w, th_h, th_crop_rect, th_dst_rect
+                        )
+                        cls._draw_region_grid(canvas, th_dst_rect, th_spx, th_spy, th_crop_rect)
+                elif state.thermal_disconnected_msg:
+                    canvas = _render_waiting_panel(
+                        cw_out,
+                        ch_out,
+                        "TERMAL KAMERA (P2 PRO)",
+                        state.thermal_disconnected_msg,
+                    )
+
+                micro_pip, micro_crop_rect, local_micro_pip = cls._crop_and_resize_microscope(
+                    micro_bgr,
+                    state.digital_zoom,
+                    state.pan_norm_x,
+                    state.pan_norm_y,
+                    pw,
+                    ph,
+                    state.micro_aspect_mode,
+                )
+                lox, loy, lnw, lnh = local_micro_pip
+                dx = px + lox
+                dy = py + loy
+                micro_dst_rect = (dx, dy, lnw, lnh)
+                micro_meta_dst_rect = micro_dst_rect
+                ruler_ref_w = lnw
+                canvas[py : py + ph, px : px + pw] = micro_pip
+
+                if state.grid_enabled:
+                    m_spx, m_spy = cls._micro_grid_spacing_px(
+                        state, src_w, micro_crop_rect, micro_dst_rect, ruler_ref_w
+                    )
+                    cls._draw_region_grid(canvas, micro_dst_rect, m_spx, m_spy, micro_crop_rect)
+
+                bg_badge = _draw_pill_label(canvas, ":: TERMAL P2 PRO", (14, 28), (30, 35, 42))
+                pip_badge = _draw_pill_label(canvas, ":: 4K", (px + 8, py + 22), (25, 32, 42))
+                panel_drag_handles = [("thermal", bg_badge), ("micro", pip_badge)]
 
             cv2.rectangle(canvas, (px, py), (px + pw, py + ph), (6, 182, 212), 2)
             # Resize grip indicator at bottom-right
@@ -876,6 +1209,7 @@ class CompositorEngine:
                 state.micro_aspect_mode,
             )
             canvas = micro_view
+            micro_meta_dst_rect = micro_dst_rect
             ruler_ref_w = micro_dst_rect[2]
 
             if th_colored is not None and th_frame is not None:
@@ -983,31 +1317,48 @@ class CompositorEngine:
                 if cw_out > bw + 24 and ch_out > bh + 24:
                     canvas[14 : 14 + bh, cw_out - bw - 14 : cw_out - 14] = badge
 
-        # Metric Grid Overlay (F10)
+        # Per-camera clipped & world-anchored Metric Grid Overlay (F10)
         if state.grid_enabled:
-            spacing_px = MetricRuler.grid_spacing_px(
-                state.grid_spacing_mm, state.ruler, ruler_ref_w, state.digital_zoom
-            )
-            if spacing_px >= 6.0:
-                grid_layer = canvas.copy()
-                gx = spacing_px
-                while gx < cw_out:
-                    ix = int(round(gx))
-                    cv2.line(grid_layer, (ix, 0), (ix, ch_out), (80, 220, 235), 1)
-                    gx += spacing_px
-                gy = spacing_px
-                while gy < ch_out:
-                    iy = int(round(gy))
-                    cv2.line(grid_layer, (0, iy), (cw_out, iy), (80, 220, 235), 1)
-                    gy += spacing_px
-                canvas = cv2.addWeighted(canvas, 0.78, grid_layer, 0.22, 0.0)
-                _draw_pill_label(
-                    canvas,
-                    f"Izgara: {state.grid_spacing_mm:.1f} mm",
-                    (14, ch_out - 16),
-                    (20, 50, 60),
-                    (160, 240, 255),
+            if mode == DisplayMode.THERMAL_ONLY:
+                if th_colored is not None and th_dst_rect is not None:
+                    th_h, th_w = th_colored.shape[:2]
+                    th_spx, th_spy = cls._thermal_grid_spacing_px(
+                        state, src_w, src_h, th_w, th_h, th_crop_rect, th_dst_rect
+                    )
+                    cls._draw_region_grid(canvas, th_dst_rect, th_spx, th_spy, th_crop_rect)
+            elif mode == DisplayMode.SPLIT_SCREEN:
+                m_spx, m_spy = cls._micro_grid_spacing_px(
+                    state, src_w, micro_crop_rect, micro_dst_rect, ruler_ref_w
                 )
+                cls._draw_region_grid(canvas, micro_dst_rect, m_spx, m_spy, micro_crop_rect)
+                if th_colored is not None and split_th_rect is not None:
+                    th_h, th_w = th_colored.shape[:2]
+                    th_spx, th_spy = cls._thermal_grid_spacing_px(
+                        state, src_w, src_h, th_w, th_h, th_crop_rect, split_th_rect
+                    )
+                    cls._draw_region_grid(canvas, split_th_rect, th_spx, th_spy, th_crop_rect)
+            elif mode == DisplayMode.SPLIT_FREEZE:
+                m_spx, m_spy = cls._micro_grid_spacing_px(
+                    state, src_w, left_ref_crop_rect, left_ref_dst_rect, ruler_ref_w
+                )
+                cls._draw_region_grid(canvas, left_ref_dst_rect, m_spx, m_spy, left_ref_crop_rect)
+                m_spx2, m_spy2 = cls._micro_grid_spacing_px(
+                    state, src_w, micro_crop_rect, micro_meta_dst_rect, ruler_ref_w
+                )
+                cls._draw_region_grid(canvas, micro_meta_dst_rect, m_spx2, m_spy2, micro_crop_rect)
+            elif mode != DisplayMode.PIP:
+                m_spx, m_spy = cls._micro_grid_spacing_px(
+                    state, src_w, micro_crop_rect, micro_dst_rect, ruler_ref_w
+                )
+                cls._draw_region_grid(canvas, micro_dst_rect, m_spx, m_spy, micro_crop_rect)
+
+            _draw_pill_label(
+                canvas,
+                f"Izgara: {state.grid_spacing_mm:.1f} mm",
+                (14, ch_out - 16),
+                (20, 50, 60),
+                (160, 240, 255),
+            )
 
         # Metric Lines & Rectangles
         for p1n, p2n in state.lines_norm:
@@ -1162,15 +1513,16 @@ class CompositorEngine:
         sample_sz = int(max(1, state.reticle_sample_size))
 
         if mode == DisplayMode.SPLIT_SCREEN:
-            half_w = cw_out // 2
-            right_w = cw_out - half_w
+            mx0, mx1 = split_micro_bounds
+            tx0, tx1 = split_therm_bounds
             if not state.reticle_pinned:
-                lx, ly = half_w // 2, ch_out // 2
+                lx = (mx0 + mx1) // 2
+                ly = ch_out // 2
                 if split_th_rect is not None:
                     rx_th = split_th_rect[0] + split_th_rect[2] // 2
                     ry_th = split_th_rect[1] + split_th_rect[3] // 2
                 else:
-                    rx_th, ry_th = half_w + right_w // 2, ch_out // 2
+                    rx_th, ry_th = (tx0 + tx1) // 2, ch_out // 2
                 target_temp_c = _sample_temp_at(temp_canvas, rx_th, ry_th, sample_sz)
             else:
                 if micro_crop_rect is not None and micro_dst_rect is not None:
@@ -1178,8 +1530,8 @@ class CompositorEngine:
                         sx_pin, sy_pin, src_w, src_h, micro_crop_rect, micro_dst_rect
                     )
                 else:
-                    lx, ly = half_w // 2, ch_out // 2
-                rx_th, ry_th = half_w + right_w // 2, ch_out // 2
+                    lx, ly = (mx0 + mx1) // 2, ch_out // 2
+                rx_th, ry_th = (tx0 + tx1) // 2, ch_out // 2
                 if th_temp_mat is not None:
                     tpt = _project_micro_norm_to_thermal_px(
                         th_mat_w, th_mat_h, src_w, src_h, state.alignment, sx_pin, sy_pin
@@ -1188,13 +1540,18 @@ class CompositorEngine:
                         target_temp_c = _sample_temp_at(
                             th_temp_mat, int(round(tpt[0])), int(round(tpt[1])), sample_sz
                         )
-                        if split_th_rect is not None:
-                            ox, oy, nw, nh = split_th_rect
-                            rx_th = ox + int(round((tpt[0] / float(max(1, th_mat_w))) * nw))
-                            ry_th = oy + int(round((tpt[1] / float(max(1, th_mat_h))) * nh))
+                        if th_crop_rect is not None and split_th_rect is not None:
+                            rx_th, ry_th = _map_src_norm_to_canvas(
+                                tpt[0] / float(max(1, th_mat_w)),
+                                tpt[1] / float(max(1, th_mat_h)),
+                                th_mat_w,
+                                th_mat_h,
+                                th_crop_rect,
+                                split_th_rect,
+                            )
             reticle_canvas_px = (lx, ly)
             if state.reticle_enabled:
-                if 0 <= lx < half_w and 0 <= ly < ch_out:
+                if mx0 <= lx < mx1 and 0 <= ly < ch_out:
                     _draw_precision_reticle(
                         canvas,
                         lx,
@@ -1205,7 +1562,7 @@ class CompositorEngine:
                         state.reticle_pinned,
                         show_badge=(split_th_rect is None),
                     )
-                if split_th_rect is not None and half_w <= rx_th < cw_out and 0 <= ry_th < ch_out:
+                if split_th_rect is not None and tx0 <= rx_th < tx1 and 0 <= ry_th < ch_out:
                     _draw_precision_reticle(
                         canvas,
                         rx_th,
@@ -1217,7 +1574,7 @@ class CompositorEngine:
                         show_badge=True,
                     )
 
-        elif mode == DisplayMode.THERMAL_ONLY:
+        elif mode == DisplayMode.THERMAL_ONLY or (mode == DisplayMode.PIP and swap_panels):
             if not state.reticle_pinned:
                 rx, ry = cw_out // 2, ch_out // 2
                 target_temp_c = _sample_temp_at(temp_canvas, rx, ry, sample_sz)
@@ -1375,6 +1732,13 @@ class CompositorEngine:
             composed_bgr=canvas,
             target_temp_c=target_temp_c,
             reticle_canvas_px=reticle_canvas_px,
+            thermal_dst_rect=th_dst_rect,
+            thermal_zoom=state.thermal_zoom,
+            micro_dst_rect=micro_meta_dst_rect,
+            swap_panels=swap_panels,
+            split_ratio=split_ratio,
+            split_divider_x=split_divider_x,
+            panel_drag_handles=panel_drag_handles,
         )
 
 

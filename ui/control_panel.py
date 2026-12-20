@@ -42,6 +42,7 @@ from core.config_manager import (
 from core.thermal_parser import PALETTE_NAMES
 from services.elektro_client import ElektroClient
 from services.vision_client import GEMINI_BASE_URL, GEMINI_MODELS, VisionClient
+from ui.component_lens_settings_dialog import apply_elektro_pairing_input
 from ui.viewport_widget import InteractionTool
 
 
@@ -51,6 +52,7 @@ class ControlPanel(QFrame):
     camera_selection_changed = Signal(int, int, int, int, int)  # micro_idx, w, h, fps, thermal_idx
     auto_power_mode_changed = Signal(bool)
     camera_aspect_mode_changed = Signal(str)  # "fit", "fill", "stretch"
+    thermal_aspect_mode_changed = Signal(str)  # "fit", "fill", "stretch"
     camera_transform_changed = Signal(bool, bool, int, bool, bool, int)  # mh, mv, mrot, th, tv, trot
     camera_uvc_changed = Signal(dict)
     camera_driver_settings_requested = Signal()
@@ -235,6 +237,13 @@ class ControlPanel(QFrame):
         row.addWidget(val_lbl)
         return row, slider, val_lbl, minus_btn, plus_btn
 
+    def _build_aspect_combo(self) -> QComboBox:
+        combo = self._configure_combo(QComboBox())
+        combo.addItem("Sığdır (Oranı Koru)", "fit")
+        combo.addItem("Doldur (Kırp)", "fill")
+        combo.addItem("Esnet (Tam Alan)", "stretch")
+        return combo
+
     def _build_camera_tab(self) -> None:
         w = QWidget()
         lay = QVBoxLayout(w)
@@ -250,11 +259,9 @@ class ControlPanel(QFrame):
         self.res_combo = self._configure_combo(QComboBox())
         for label, mw, mh, mfps in RESOLUTION_PRESETS:
             self.res_combo.addItem(label, (mw, mh, mfps))
-        self.aspect_mode_combo = self._configure_combo(QComboBox())
-        self.aspect_mode_combo.addItem("Sığdır (Oranı Koru)", "fit")
-        self.aspect_mode_combo.addItem("Doldur (Kırp)", "fill")
-        self.aspect_mode_combo.addItem("Esnet (Tam Alan)", "stretch")
+        self.aspect_mode_combo = self._build_aspect_combo()
         self.thermal_combo = self._configure_combo(QComboBox())
+        self.thermal_aspect_combo = self._build_aspect_combo()
         self.micro_flip_h_chk = QCheckBox("Yatay")
         self.micro_flip_v_chk = QCheckBox("Dikey")
         self.micro_rot_combo = QComboBox()
@@ -289,6 +296,7 @@ class ControlPanel(QFrame):
         form.addRow("En-Boy Oranı:", self.aspect_mode_combo)
         form.addRow("Mikroskop Yön:", micro_flip_row)
         form.addRow("Termal P2 Pro:", self.thermal_combo)
+        form.addRow("Termal Oran:", self.thermal_aspect_combo)
         form.addRow("Termal Yön:", thermal_flip_row)
         form.addRow(self.auto_power_chk)
         form.addRow(self.refresh_cams_btn)
@@ -396,6 +404,7 @@ class ControlPanel(QFrame):
         self.res_combo.currentIndexChanged.connect(self._emit_camera_change)
         self.aspect_mode_combo.currentIndexChanged.connect(self._emit_aspect_mode_change)
         self.thermal_combo.currentIndexChanged.connect(self._emit_camera_change)
+        self.thermal_aspect_combo.currentIndexChanged.connect(self._emit_thermal_aspect_mode_change)
         self.micro_flip_h_chk.toggled.connect(self._emit_camera_transform_change)
         self.micro_flip_v_chk.toggled.connect(self._emit_camera_transform_change)
         self.micro_rot_combo.currentIndexChanged.connect(self._emit_camera_transform_change)
@@ -945,7 +954,17 @@ class ControlPanel(QFrame):
         self.cl_api_port_spin.setRange(1024, 65535)
         self.cl_api_port_spin.setValue(8766)
         self.cl_inv_url_edit = QLineEdit()
-        self.cl_inv_url_edit.setPlaceholderText("http://127.0.0.1:8765 (Elektro Wi-Fi Sunucu)")
+        self.cl_inv_url_edit.setPlaceholderText("http://127.0.0.1:8765 veya elektro-pair:... yapıştırın")
+        self.cl_inv_token_edit = QLineEdit()
+        self.cl_inv_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.cl_inv_token_edit.setPlaceholderText("Eşleştirme anahtarı veya elektro-pair:...")
+        self.cl_show_token_chk = QCheckBox("Göster")
+        tok_row = QHBoxLayout()
+        tok_row.setContentsMargins(0, 0, 0, 0)
+        tok_row.setSpacing(4)
+        tok_row.addWidget(self.cl_inv_token_edit, 1)
+        tok_row.addWidget(self.cl_show_token_chk, 0)
+
         self.cl_elektro_test_btn = QPushButton("Elektro Bağlantı Testi (:8765)")
         self.cl_elektro_status_lbl = QLabel("")
         self.cl_elektro_status_lbl.setWordWrap(True)
@@ -956,6 +975,7 @@ class ControlPanel(QFrame):
         form_inv.addRow(self.cl_api_enabled_chk)
         form_inv.addRow("Yerel Port:", self.cl_api_port_spin)
         form_inv.addRow("Elektro URL:", self.cl_inv_url_edit)
+        form_inv.addRow("Eşleştirme Anahtarı:", tok_row)
         form_inv.addRow(self.cl_elektro_test_btn)
         form_inv.addRow(self.cl_elektro_status_lbl)
         form_inv.addRow(self.cl_keep_thermal_chk)
@@ -972,6 +992,17 @@ class ControlPanel(QFrame):
             lambda show: self.ai_api_key_edit.setEchoMode(
                 QLineEdit.EchoMode.Normal if show else QLineEdit.EchoMode.Password
             )
+        )
+        self.cl_show_token_chk.toggled.connect(
+            lambda show: self.cl_inv_token_edit.setEchoMode(
+                QLineEdit.EchoMode.Normal if show else QLineEdit.EchoMode.Password
+            )
+        )
+        self.cl_inv_url_edit.textChanged.connect(
+            lambda txt: apply_elektro_pairing_input(txt, self.cl_inv_url_edit, self.cl_inv_token_edit)
+        )
+        self.cl_inv_token_edit.textChanged.connect(
+            lambda txt: apply_elektro_pairing_input(txt, self.cl_inv_url_edit, self.cl_inv_token_edit)
         )
         self.ai_test_btn.clicked.connect(self._run_ai_connection_test)
         self.cl_elektro_test_btn.clicked.connect(self._run_elektro_connection_test)
@@ -1010,8 +1041,14 @@ class ControlPanel(QFrame):
             self.ai_model_combo.blockSignals(False)
 
     def _run_elektro_connection_test(self) -> None:
+        apply_elektro_pairing_input(
+            self.cl_inv_url_edit.text(), self.cl_inv_url_edit, self.cl_inv_token_edit
+        ) or apply_elektro_pairing_input(
+            self.cl_inv_token_edit.text(), self.cl_inv_url_edit, self.cl_inv_token_edit
+        )
         url = self.cl_inv_url_edit.text().strip() or "http://127.0.0.1:8765"
-        res = ElektroClient(base_url=url, timeout_sec=2.5).test_status()
+        token = self.cl_inv_token_edit.text().strip()
+        res = ElektroClient(base_url=url, timeout_sec=2.5, access_token=token).test_status()
         ok = bool(res.get("ok"))
         self.cl_elektro_status_lbl.setText(str(res.get("message", "")))
         self.cl_elektro_status_lbl.setStyleSheet(
@@ -1031,6 +1068,7 @@ class ControlPanel(QFrame):
         cfg.api_enabled = self.cl_api_enabled_chk.isChecked()
         cfg.api_port = int(self.cl_api_port_spin.value())
         cfg.inventory_endpoint_url = self.cl_inv_url_edit.text().strip()
+        cfg.inventory_api_token = self.cl_inv_token_edit.text().strip()
         cfg.keep_thermal_active = self.cl_keep_thermal_chk.isChecked()
         cfg.auto_rotate_ocr = self.cl_auto_rotate_chk.isChecked()
         self._cl_cfg_base = replace(cfg)
@@ -1054,6 +1092,12 @@ class ControlPanel(QFrame):
             return
         mode = str(self.aspect_mode_combo.currentData() or "fit")
         self.camera_aspect_mode_changed.emit(mode)
+
+    def _emit_thermal_aspect_mode_change(self) -> None:
+        if self._block_signals:
+            return
+        mode = str(self.thermal_aspect_combo.currentData() or "fit")
+        self.thermal_aspect_mode_changed.emit(mode)
 
     def _emit_camera_transform_change(self) -> None:
         if self._block_signals:
@@ -1201,6 +1245,11 @@ class ControlPanel(QFrame):
             tr_idx = self.thermal_rot_combo.findData(int(cfg.camera.thermal_rotation) % 360)
             if tr_idx >= 0:
                 self.thermal_rot_combo.setCurrentIndex(tr_idx)
+            tar_idx = self.thermal_aspect_combo.findData(
+                str(getattr(cfg.camera, "thermal_aspect_mode", "fit") or "fit")
+            )
+            if tar_idx >= 0:
+                self.thermal_aspect_combo.setCurrentIndex(tar_idx)
             self._uvc_debounce_timer.stop()
             self.brightness_slider.setValue(int(cfg.camera.microscope_brightness))
             self.exposure_slider.setValue(int(cfg.camera.microscope_exposure))
@@ -1273,6 +1322,7 @@ class ControlPanel(QFrame):
             self.cl_api_enabled_chk.setChecked(bool(cl.api_enabled))
             self.cl_api_port_spin.setValue(max(1024, min(65535, int(cl.api_port or 8766))))
             self.cl_inv_url_edit.setText(str(cl.inventory_endpoint_url or ""))
+            self.cl_inv_token_edit.setText(str(getattr(cl, "inventory_api_token", "") or ""))
             self.cl_keep_thermal_chk.setChecked(bool(cl.keep_thermal_active))
             self.cl_auto_rotate_chk.setChecked(bool(cl.auto_rotate_ocr))
         finally:

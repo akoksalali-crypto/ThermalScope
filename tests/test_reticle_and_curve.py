@@ -251,3 +251,449 @@ def test_main_window_reticle_and_curve_shortcuts_and_layout(tmp_path, monkeypatc
             win._force_quit = True
             win.close()
             app.processEvents()
+
+
+def test_thermal_wheel_zoom_in_thermal_only_split_and_pip(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QPoint, QRect, QSize
+    from PySide6.QtGui import QImage, QWheelEvent
+    from ui.viewport_widget import ViewportWidget
+
+    app = QApplication.instance() or QApplication([])
+
+    # Synthetic 256x192 Y16 thermal frame with a single bright hotspot at bottom-right (x=192, y=144)
+    raw = np.zeros((384, 256), dtype=np.uint16)
+    temp_u16 = np.full((192, 256), int((25.0 + 273.15) * 64), dtype=np.uint16)
+    temp_u16[138:150, 186:198] = int((95.0 + 273.15) * 64)
+    raw[192:, :] = temp_u16
+    micro = np.full((720, 1280, 3), 40, dtype=np.uint8)
+
+    # At 1x vs 3x thermal_zoom on bottom-right (0.75, 0.75), zoomed thermal frame must differ and keep hotspot
+    for mode in (DisplayMode.THERMAL_ONLY, DisplayMode.SPLIT_SCREEN, DisplayMode.PIP):
+        m1 = CompositorEngine.compose(
+            micro, raw, CompositeState(display_mode=mode, grid_enabled=True), (1280, 720)
+        )
+        m3 = CompositorEngine.compose(
+            micro,
+            raw,
+            CompositeState(
+                display_mode=mode,
+                grid_enabled=True,
+                thermal_zoom=3.0,
+                thermal_pan_nx=0.75,
+                thermal_pan_ny=0.75,
+            ),
+            (1280, 720),
+        )
+        assert not np.array_equal(m1.composed_bgr, m3.composed_bgr)
+        assert m3.max_c is not None and m3.max_c > 85.0
+        if mode == DisplayMode.THERMAL_ONLY:
+            assert m3.thermal_dst_rect is not None
+
+    # In SPLIT_SCREEN with grid_enabled, zooming 4K must NOT zoom/alter the right (thermal) side or grid, and vice versa
+    base_split = CompositorEngine.compose(
+        micro,
+        raw,
+        CompositeState(display_mode=DisplayMode.SPLIT_SCREEN, grid_enabled=True),
+        (1280, 720),
+    )
+    micro_only_zoom = CompositorEngine.compose(
+        micro,
+        raw,
+        CompositeState(
+            display_mode=DisplayMode.SPLIT_SCREEN,
+            grid_enabled=True,
+            digital_zoom=3.0,
+            pan_norm_x=0.7,
+            pan_norm_y=0.7,
+            thermal_zoom=1.0,
+        ),
+        (1280, 720),
+    )
+    assert np.array_equal(base_split.composed_bgr[:, 642:], micro_only_zoom.composed_bgr[:, 642:])
+
+    therm_only_zoom = CompositorEngine.compose(
+        micro,
+        raw,
+        CompositeState(
+            display_mode=DisplayMode.SPLIT_SCREEN,
+            grid_enabled=True,
+            digital_zoom=1.0,
+            thermal_zoom=3.0,
+            thermal_pan_nx=0.75,
+            thermal_pan_ny=0.75,
+        ),
+        (1280, 720),
+    )
+    # Exclude 10px MIN crosshair overhang at the x=640 thermal seam
+    assert np.array_equal(base_split.composed_bgr[:, :628], therm_only_zoom.composed_bgr[:, :628])
+    assert not np.array_equal(base_split.composed_bgr[:, 642:], therm_only_zoom.composed_bgr[:, 642:])
+
+    # In PIP with grid_enabled, 4K zoom must NOT bleed into PiP thermal interior
+    base_pip = CompositorEngine.compose(
+        micro,
+        raw,
+        CompositeState(display_mode=DisplayMode.PIP, grid_enabled=True),
+        (1280, 720),
+    )
+    micro_zoom_pip = CompositorEngine.compose(
+        micro,
+        raw,
+        CompositeState(
+            display_mode=DisplayMode.PIP,
+            grid_enabled=True,
+            digital_zoom=3.0,
+            thermal_zoom=1.0,
+        ),
+        (1280, 720),
+    )
+    px, py, pw, ph = base_pip.pip_rect_px
+    assert np.array_equal(
+        base_pip.composed_bgr[py + 2 : py + ph - 14, px + 2 : px + pw - 14],
+        micro_zoom_pip.composed_bgr[py + 2 : py + ph - 14, px + 2 : px + pw - 14],
+    )
+
+    # ViewportWidget routes mouse-wheel zoom independently per hovered camera
+    vp = ViewportWidget()
+    vp.resize(QSize(1280, 720))
+    vp._draw_rect = QRect(0, 0, 1280, 720)
+    micro_emitted: list[tuple[float, float, float]] = []
+    therm_emitted: list[tuple[float, float, float]] = []
+    vp.zoom_pan_changed.connect(lambda z, x, y: micro_emitted.append((z, x, y)))
+    vp.thermal_zoom_pan_changed.connect(lambda z, x, y: therm_emitted.append((z, x, y)))
+
+    vp.update_frame(QImage(1280, 720, QImage.Format.Format_RGB888), base_split)
+
+    # Wheel over right (thermal) half -> ONLY thermal zooms
+    wheel_th = QWheelEvent(
+        QPointF(960, 360),
+        QPointF(960, 360),
+        QPoint(0, 0),
+        QPoint(0, 120),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    vp.wheelEvent(wheel_th)
+    app.processEvents()
+    assert len(micro_emitted) == 0
+    assert len(therm_emitted) == 1
+    assert therm_emitted[0][0] > 1.15
+    assert abs(therm_emitted[0][1] - 0.5) < 0.02
+
+    # Wheel over left (4K) half -> ONLY micro zooms
+    wheel_m = QWheelEvent(
+        QPointF(320, 360),
+        QPointF(320, 360),
+        QPoint(0, 0),
+        QPoint(0, 120),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    vp.wheelEvent(wheel_m)
+    app.processEvents()
+    assert len(micro_emitted) == 1
+    assert micro_emitted[0][0] > 1.15
+    assert len(therm_emitted) == 1
+
+    # Sync zoom mode zooms both simultaneously
+    vp.set_sync_zoom(True)
+    vp.wheelEvent(wheel_th)
+    app.processEvents()
+    assert len(micro_emitted) == 2
+    assert len(therm_emitted) == 2
+    vp.close()
+
+    # End-to-end MainWindow verification: wheel on THERMAL_ONLY updates CompositorThread._state.thermal_zoom
+    from ui.main_window import MainWindow
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        from pathlib import Path
+        import time
+
+        cfg_mgr = ConfigManager(Path(tmpdir) / "cfg_thzoom.json")
+        win = MainWindow(
+            config_manager=cfg_mgr,
+            demo_mode=True,
+            enable_tray=False,
+            kiosk_mode=False,
+        )
+        try:
+            win.resize(1280, 720)
+            win.show()
+            win.set_display_mode(DisplayMode.THERMAL_ONLY)
+            for _ in range(30):
+                app.processEvents()
+                meta = win.compositor_thread.get_latest_meta()
+                if meta is not None and meta.display_mode == DisplayMode.THERMAL_ONLY:
+                    break
+                time.sleep(0.02)
+
+            cx = win.viewport.width() * 0.5
+            cy = win.viewport.height() * 0.5
+            win.viewport.wheelEvent(
+                QWheelEvent(
+                    QPointF(cx, cy),
+                    QPointF(cx, cy),
+                    QPoint(0, 0),
+                    QPoint(0, 120),
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.NoModifier,
+                    Qt.ScrollPhase.NoScrollPhase,
+                    False,
+                )
+            )
+            app.processEvents()
+            assert win._state.thermal_zoom > 1.15
+            assert win.compositor_thread._state.thermal_zoom > 1.15
+            assert "Termal: 1.2x" in win.zoom_lbl.text()
+
+            for _ in range(25):
+                app.processEvents()
+                meta = win.compositor_thread.get_latest_meta()
+                if meta is not None and meta.thermal_zoom > 1.15:
+                    break
+                time.sleep(0.02)
+            meta = win.compositor_thread.get_latest_meta()
+            assert meta is not None and meta.thermal_zoom > 1.15
+        finally:
+            win._force_quit = True
+            win.close()
+            app.processEvents()
+
+
+def test_thermal_aspect_ratio_modes_and_ui_persistence(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    micro = np.full((720, 1280, 3), 40, dtype=np.uint8)
+    raw = DemoP2ProGenerator().read_raw_frame()
+
+    # 1. THERMAL_ONLY: fit keeps 4:3 pillarbox (960x720), fill & stretch cover full 1280x720
+    m_fit = CompositorEngine.compose(
+        micro,
+        raw,
+        CompositeState(display_mode=DisplayMode.THERMAL_ONLY, thermal_aspect_mode="fit", grid_enabled=True),
+        (1280, 720),
+    )
+    m_fill = CompositorEngine.compose(
+        micro,
+        raw,
+        CompositeState(display_mode=DisplayMode.THERMAL_ONLY, thermal_aspect_mode="fill", grid_enabled=True),
+        (1280, 720),
+    )
+    m_stretch = CompositorEngine.compose(
+        micro,
+        raw,
+        CompositeState(display_mode=DisplayMode.THERMAL_ONLY, thermal_aspect_mode="stretch", grid_enabled=True),
+        (1280, 720),
+    )
+    assert m_fit.thermal_dst_rect == (160, 0, 960, 720)
+    assert m_fill.thermal_dst_rect == (0, 0, 1280, 720)
+    assert m_stretch.thermal_dst_rect == (0, 0, 1280, 720)
+    assert not np.array_equal(m_fill.composed_bgr, m_stretch.composed_bgr)
+
+    # 2. SPLIT_SCREEN: fill fills entire right half (640..1280, 0..720) without black bars
+    s_fit = CompositorEngine.compose(
+        micro,
+        raw,
+        CompositeState(display_mode=DisplayMode.SPLIT_SCREEN, thermal_aspect_mode="fit"),
+        (1280, 720),
+    )
+    s_fill = CompositorEngine.compose(
+        micro,
+        raw,
+        CompositeState(display_mode=DisplayMode.SPLIT_SCREEN, thermal_aspect_mode="fill"),
+        (1280, 720),
+    )
+    assert s_fit.thermal_dst_rect == (640, 120, 640, 480)
+    assert s_fill.thermal_dst_rect == (640, 0, 640, 720)
+
+    # 3. OVERLAY must NOT be affected by thermal_aspect_mode
+    ov_fit = CompositorEngine.compose(
+        micro, raw, CompositeState(display_mode=DisplayMode.OVERLAY, thermal_aspect_mode="fit"), (1280, 720)
+    )
+    ov_fill = CompositorEngine.compose(
+        micro, raw, CompositeState(display_mode=DisplayMode.OVERLAY, thermal_aspect_mode="fill"), (1280, 720)
+    )
+    assert np.array_equal(ov_fit.composed_bgr, ov_fill.composed_bgr)
+
+    # 4. ControlPanel + ConfigManager persistence round-trip
+    cfg_mgr = ConfigManager(tmp_path / "cfg_th_ar.json")
+    win = MainWindow(config_manager=cfg_mgr, demo_mode=True, enable_tray=False, kiosk_mode=False)
+    try:
+        idx_fill = win.control_panel.thermal_aspect_combo.findData("fill")
+        assert idx_fill >= 0
+        win.control_panel.thermal_aspect_combo.setCurrentIndex(idx_fill)
+        app.processEvents()
+        assert win.cfg.camera.thermal_aspect_mode == "fill"
+        assert win._state.thermal_aspect_mode == "fill"
+        reloaded = ConfigManager(tmp_path / "cfg_th_ar.json").load()
+        assert reloaded.camera.thermal_aspect_mode == "fill"
+    finally:
+        win._force_quit = True
+        win.close()
+        app.processEvents()
+
+
+def test_drag_drop_panel_swap_split_divider_and_persistence(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QPoint, QRect, QSize
+    from PySide6.QtGui import QImage, QWheelEvent
+    from ui.main_window import MainWindow
+    from ui.viewport_widget import ViewportWidget
+
+    app = QApplication.instance() or QApplication([])
+    micro = np.full((720, 1280, 3), 40, dtype=np.uint8)
+    raw = DemoP2ProGenerator().read_raw_frame()
+
+    # 1. Compositor SPLIT_SCREEN swapped + custom split_ratio=0.65
+    m_split_swapped = CompositorEngine.compose(
+        micro,
+        raw,
+        CompositeState(
+            display_mode=DisplayMode.SPLIT_SCREEN,
+            swap_panels=True,
+            split_ratio=0.65,
+            grid_enabled=True,
+            msx_enabled=True,
+        ),
+        (1280, 720),
+    )
+    assert m_split_swapped.split_divider_x == int(round(1280 * 0.65))
+    assert m_split_swapped.thermal_dst_rect is not None
+    assert m_split_swapped.micro_dst_rect is not None
+    assert m_split_swapped.thermal_dst_rect[0] < m_split_swapped.split_divider_x
+    assert m_split_swapped.micro_dst_rect[0] >= m_split_swapped.split_divider_x
+    handles = dict(m_split_swapped.panel_drag_handles)
+    assert handles["thermal"][0] < m_split_swapped.split_divider_x
+    assert handles["micro"][0] >= m_split_swapped.split_divider_x
+
+    # 2. Compositor PIP swapped: thermal background + 4K inside pip_rect_px
+    m_pip_swapped = CompositorEngine.compose(
+        micro,
+        raw,
+        CompositeState(display_mode=DisplayMode.PIP, swap_panels=True, grid_enabled=True),
+        (1280, 720),
+    )
+    px, py, pw, ph = m_pip_swapped.pip_rect_px
+    assert m_pip_swapped.thermal_dst_rect[2] >= 960
+    assert px <= m_pip_swapped.micro_dst_rect[0] <= px + pw
+    assert py <= m_pip_swapped.micro_dst_rect[1] <= py + ph
+
+    # 3. ViewportWidget Drag & Drop handle swap, divider drag & double-click, and swapped wheel routing
+    vp = ViewportWidget()
+    vp.resize(QSize(1280, 720))
+    vp._draw_rect = QRect(0, 0, 1280, 720)
+    swaps: list[bool] = []
+    ratios_live: list[float] = []
+    ratios_commit: list[float] = []
+    micro_z: list[float] = []
+    therm_z: list[float] = []
+    vp.swap_panels_requested.connect(lambda: swaps.append(True))
+    vp.split_ratio_changed.connect(ratios_live.append)
+    vp.split_ratio_committed.connect(ratios_commit.append)
+    vp.zoom_pan_changed.connect(lambda z, _x, _y: micro_z.append(z))
+    vp.thermal_zoom_pan_changed.connect(lambda z, _x, _y: therm_z.append(z))
+
+    m_split_norm = CompositorEngine.compose(
+        micro,
+        raw,
+        CompositeState(display_mode=DisplayMode.SPLIT_SCREEN, swap_panels=False, split_ratio=0.5),
+        (1280, 720),
+    )
+    vp.update_frame(QImage(1280, 720, QImage.Format.Format_RGB888), m_split_norm)
+    h_norm = dict(m_split_norm.panel_drag_handles)
+    hx, hy, hw, hh = h_norm["micro"]
+    start_pt = QPointF(hx + hw * 0.5, hy + hh * 0.5)
+    dev = QPointingDevice.primaryPointingDevice()
+
+    # Dragging micro handle and dropping on SAME left side does NOT swap
+    vp.mousePressEvent(
+        QMouseEvent(QMouseEvent.Type.MouseButtonPress, start_pt, start_pt, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, dev)
+    )
+    assert vp._panel_drag_source == "micro"
+    vp.mouseMoveEvent(
+        QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(250, 120), QPointF(250, 120), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, dev)
+    )
+    vp.mouseReleaseEvent(
+        QMouseEvent(QMouseEvent.Type.MouseButtonRelease, QPointF(250, 120), QPointF(250, 120), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, dev)
+    )
+    assert len(swaps) == 0
+
+    # Dragging micro handle onto RIGHT side swaps panels
+    vp.mousePressEvent(
+        QMouseEvent(QMouseEvent.Type.MouseButtonPress, start_pt, start_pt, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, dev)
+    )
+    vp.mouseMoveEvent(
+        QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(950, 200), QPointF(950, 200), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, dev)
+    )
+    # Render Ghost overlay during active drag
+    drag_img = QImage(1280, 720, QImage.Format.Format_ARGB32)
+    vp.render(drag_img)
+    vp.mouseReleaseEvent(
+        QMouseEvent(QMouseEvent.Type.MouseButtonRelease, QPointF(950, 200), QPointF(950, 200), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, dev)
+    )
+    assert len(swaps) == 1
+
+    # Dragging divider at x=640 moves split ratio (clamped <= 0.70); double-clicking divider resets to 0.5
+    vp.mousePressEvent(
+        QMouseEvent(QMouseEvent.Type.MouseButtonPress, QPointF(640, 360), QPointF(640, 360), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, dev)
+    )
+    assert vp._split_dragging is True
+    vp.mouseMoveEvent(
+        QMouseEvent(QMouseEvent.Type.MouseMove, QPointF(1100, 360), QPointF(1100, 360), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, dev)
+    )
+    vp.mouseReleaseEvent(
+        QMouseEvent(QMouseEvent.Type.MouseButtonRelease, QPointF(1100, 360), QPointF(1100, 360), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, dev)
+    )
+    assert abs(ratios_live[-1] - 0.70) < 1e-4
+    assert abs(ratios_commit[-1] - 0.70) < 1e-4
+
+    # Update frame with swapped SPLIT_SCREEN and verify wheel routes to swapped cameras
+    vp.set_swap_panels(True)
+    vp.set_split_ratio(0.65)
+    vp.update_frame(QImage(1280, 720, QImage.Format.Format_RGB888), m_split_swapped)
+    vp.mouseDoubleClickEvent(
+        QMouseEvent(QMouseEvent.Type.MouseButtonDblClick, QPointF(m_split_swapped.split_divider_x, 360), QPointF(m_split_swapped.split_divider_x, 360), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, dev)
+    )
+    assert ratios_commit[-1] == 0.5
+
+    # Wheel over left side (thermal when swapped) -> ONLY thermal zooms
+    vp.update_frame(QImage(1280, 720, QImage.Format.Format_RGB888), m_split_swapped)
+    vp.wheelEvent(
+        QWheelEvent(QPointF(300, 360), QPointF(300, 360), QPoint(0, 0), QPoint(0, 120), Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+    )
+    assert len(therm_z) == 1 and len(micro_z) == 0
+
+    # Double-clicking inside PiP box swaps panels
+    vp.update_frame(QImage(1280, 720, QImage.Format.Format_RGB888), m_pip_swapped)
+    vp.mouseDoubleClickEvent(
+        QMouseEvent(QMouseEvent.Type.MouseButtonDblClick, QPointF(px + pw * 0.5, py + ph * 0.5), QPointF(px + pw * 0.5, py + ph * 0.5), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, dev)
+    )
+    assert len(swaps) == 2
+    vp.close()
+
+    # 4. MainWindow swap + split_ratio persistence
+    cfg_mgr = ConfigManager(tmp_path / "cfg_swap.json")
+    win = MainWindow(config_manager=cfg_mgr, demo_mode=True, enable_tray=False, kiosk_mode=False)
+    try:
+        win.set_display_mode(DisplayMode.SPLIT_SCREEN)
+        win.toggle_swap_panels()
+        win._on_split_ratio_committed(0.62)
+        app.processEvents()
+        assert win._state.swap_panels is True
+        assert win.swap_panels_btn.isChecked() is True
+        assert win.zoom_lbl.text().startswith("T:")
+        reloaded = ConfigManager(tmp_path / "cfg_swap.json").load()
+        assert reloaded.swap_camera_panels is True
+        assert abs(reloaded.split_ratio - 0.62) < 1e-4
+    finally:
+        win._force_quit = True
+        win.close()
+        app.processEvents()

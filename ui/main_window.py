@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import json
 import os
@@ -69,7 +70,7 @@ from ui.elektro_quick_add_dialog import ElektroQuickAddDialog
 from ui.report_dialog import RepairReportDialog
 from ui.thermal_curve_widget import ThermalCurvePanel
 from ui.viewport_widget import InteractionTool, ViewportWidget
-from utils.paths import captures_dir, is_frozen, project_root, reports_dir, resource_path
+from utils.paths import app_icon_paths, captures_dir, is_frozen, project_root, reports_dir
 from utils.system_power import prevent_display_sleep, run_system_power_command
 from utils.win_tray import WinTrayController, is_autostart_enabled, set_autostart
 
@@ -144,6 +145,7 @@ class _ElektroSearchWorker(QThread):
         part_number: str,
         marking_code: str = "",
         equivalents: str = "",
+        access_token: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -151,9 +153,14 @@ class _ElektroSearchWorker(QThread):
         self.part_number = part_number
         self.marking_code = marking_code
         self.equivalents = equivalents
+        self.access_token = access_token
 
     def run(self) -> None:
-        res = ElektroClient(base_url=self.base_url, timeout_sec=2.0).search_component(
+        res = ElektroClient(
+            base_url=self.base_url,
+            timeout_sec=2.0,
+            access_token=self.access_token,
+        ).search_component(
             part_number=self.part_number,
             marking_code=self.marking_code,
             equivalents=self.equivalents,
@@ -180,9 +187,11 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("ThermalScope — Elektronik Tamir & Termal-Optik Analiz")
         self.resize(1460, 880)
 
-        icon_file = resource_path("assets/icons/app_icon.png")
-        if icon_file.exists():
-            self.setWindowIcon(QIcon(str(icon_file)))
+        icon = QIcon()
+        for icon_file in app_icon_paths():
+            icon.addFile(str(icon_file))
+        if not icon.isNull():
+            self.setWindowIcon(icon)
 
         self.cfg_mgr = config_manager if config_manager is not None else ConfigManager()
         self.cfg = self.cfg_mgr.load()
@@ -191,6 +200,9 @@ class MainWindow(QMainWindow):
         self._enable_tray = False if self._kiosk_mode else enable_tray
         self._force_quit = False
         self._sleeping = False if self._kiosk_mode else bool(start_hidden)
+        self._restore_maximized = not self._kiosk_mode
+        self._restore_fullscreen = self._kiosk_mode
+        self._was_maximized_before_fullscreen = not self._kiosk_mode
         self._frozen = False
         self._last_curve_push = 0.0
         self._last_alarm_beep = 0.0
@@ -251,7 +263,14 @@ class MainWindow(QMainWindow):
         self._refresh_cameras(initial=True)
         self.control_panel.load_config(self.cfg)
         self._refresh_status_lens_combo()
+        self.viewport.set_display_mode(self._state.display_mode)
         self.viewport.set_pip_rect_norm(self.cfg.pip_rect_norm)
+        self.viewport.set_swap_panels(self._state.swap_panels)
+        self.viewport.set_split_ratio(self._state.split_ratio)
+        self.swap_panels_btn.blockSignals(True)
+        self.swap_panels_btn.setChecked(self._state.swap_panels)
+        self.swap_panels_btn.blockSignals(False)
+        self._refresh_zoom_label()
 
         # Recording timer
         self._rec_timer = QTimer(self)
@@ -277,10 +296,9 @@ class MainWindow(QMainWindow):
         self.compositor_thread.start()
 
     def _sync_state_from_config(self) -> None:
-        try:
-            self._state.display_mode = DisplayMode(self.cfg.display_mode)
-        except ValueError:
-            self._state.display_mode = DisplayMode.OVERLAY
+        self._state.display_mode = DisplayMode(self.cfg.display_mode) if self.cfg.display_mode in {m.value for m in DisplayMode} else DisplayMode.OVERLAY
+        self._state.swap_panels = bool(getattr(self.cfg, "swap_camera_panels", False))
+        self._state.split_ratio = max(0.30, min(0.70, float(getattr(self.cfg, "split_ratio", 0.5) or 0.5)))
         self._state.pip_rect_norm = list(self.cfg.pip_rect_norm)
         th = self.cfg.thermal
         self._state.opacity = th.opacity
@@ -314,54 +332,18 @@ class MainWindow(QMainWindow):
         self._state.thermal_flip_h = bool(self.cfg.camera.thermal_flip_h)
         self._state.thermal_flip_v = bool(self.cfg.camera.thermal_flip_v)
         self._state.thermal_rotation = int(self.cfg.camera.thermal_rotation) % 360
+        self._state.thermal_aspect_mode = str(
+            getattr(self.cfg.camera, "thermal_aspect_mode", "fit") or "fit"
+        )
 
     def _push_state_to_compositor(self) -> None:
         # Pass a shallow copy of CompositeState so compositor reads consistent snapshot
-        snap = CompositeState(
-            display_mode=self._state.display_mode,
-            digital_zoom=self._state.digital_zoom,
-            pan_norm_x=self._state.pan_norm_x,
-            pan_norm_y=self._state.pan_norm_y,
+        snap = replace(
+            self._state,
             pip_rect_norm=list(self._state.pip_rect_norm),
-            opacity=self._state.opacity,
-            palette=self._state.palette,
-            emissivity=self._state.emissivity,
-            ambient_c=self._state.ambient_c,
-            offset_c=self._state.offset_c,
-            alarm_enabled=self._state.alarm_enabled,
-            alarm_threshold_c=self._state.alarm_threshold_c,
-            hotspot_enabled=self._state.hotspot_enabled,
-            isotherm_enabled=self._state.isotherm_enabled,
-            isotherm_threshold_c=self._state.isotherm_threshold_c,
-            msx_enabled=self._state.msx_enabled,
-            msx_strength=self._state.msx_strength,
-            colorbar_enabled=self._state.colorbar_enabled,
-            span_lock_enabled=self._state.span_lock_enabled,
-            span_min_c=self._state.span_min_c,
-            span_max_c=self._state.span_max_c,
-            grid_enabled=self._state.grid_enabled,
-            grid_spacing_mm=self._state.grid_spacing_mm,
-            roi_norm=self._state.roi_norm,
             spot_pins_norm=list(self._state.spot_pins_norm),
-            reticle_enabled=self._state.reticle_enabled,
-            reticle_pinned=self._state.reticle_pinned,
-            reticle_pos_norm=self._state.reticle_pos_norm,
-            reticle_sample_size=self._state.reticle_sample_size,
-            peak_hold_enabled=self._state.peak_hold_enabled,
-            peak_hold_decay_sec=self._state.peak_hold_decay_sec,
             lines_norm=list(self._state.lines_norm),
             rects_norm=list(self._state.rects_norm),
-            calibration_line_norm=self._state.calibration_line_norm,
-            show_homography_handles=self._state.show_homography_handles,
-            alignment=self._state.alignment,
-            ruler=self._state.ruler,
-            micro_flip_h=self._state.micro_flip_h,
-            micro_flip_v=self._state.micro_flip_v,
-            micro_rotation=self._state.micro_rotation,
-            micro_aspect_mode=self._state.micro_aspect_mode,
-            thermal_flip_h=self._state.thermal_flip_h,
-            thermal_flip_v=self._state.thermal_flip_v,
-            thermal_rotation=self._state.thermal_rotation,
         )
         self.compositor_thread.update_state(snap)
 
@@ -430,7 +412,13 @@ class MainWindow(QMainWindow):
         self.zoom_lbl = QLabel("Zoom: 1.0x")
         self.zoom_lbl.setStyleSheet("color:#06B6D4; font-weight:700; padding:0 4px;")
         self.reset_zoom_btn = QPushButton("1.0x (R)")
-        self.reset_zoom_btn.setToolTip("Dijital yakınlaştırmayı sıfırla (R)")
+        self.reset_zoom_btn.setToolTip("Dijital yakınlaştırmayı sıfırla (R: Aktif | Shift+R: Tümü)")
+        self.sync_zoom_btn = QPushButton("Senkron")
+        self.sync_zoom_btn.setCheckable(True)
+        self.sync_zoom_btn.setToolTip("4K ve Termal kameraları birlikte zoomla / bağımsız bırak")
+        self.swap_panels_btn = QPushButton("⇄ (X)")
+        self.swap_panels_btn.setCheckable(True)
+        self.swap_panels_btn.setToolTip("Yan Yana / PiP modunda 4K ve Termal panellerini yer değiştir (X)")
         self.quick_before_btn = QPushButton("Öncesi")
         self.quick_before_btn.setToolTip("Rapor için onarım öncesi görseli yakala")
         self.quick_after_btn = QPushButton("Sonrası")
@@ -450,6 +438,8 @@ class MainWindow(QMainWindow):
         tlay.addWidget(self.curve_btn)
         tlay.addWidget(self.zoom_lbl)
         tlay.addWidget(self.reset_zoom_btn)
+        tlay.addWidget(self.sync_zoom_btn)
+        tlay.addWidget(self.swap_panels_btn)
         tlay.addWidget(self.quick_before_btn)
         tlay.addWidget(self.quick_after_btn)
         tlay.addWidget(self.quick_report_btn)
@@ -622,6 +612,7 @@ class MainWindow(QMainWindow):
         for key, fn in [
             ("Space", self._handle_space_shortcut),
             ("L", self.toggle_component_lens_mode),
+            ("X", self.toggle_swap_panels),
             ("C", self._toggle_reticle),
             ("P", self._toggle_peak_hold),
             ("G", self._toggle_curve_panel),
@@ -656,7 +647,9 @@ class MainWindow(QMainWindow):
         self.freeze_btn.toggled.connect(self.set_frozen)
         self.reticle_btn.toggled.connect(self._set_reticle_enabled)
         self.curve_btn.toggled.connect(self._set_curve_panel_visible)
-        self.reset_zoom_btn.clicked.connect(self.reset_zoom_pan)
+        self.reset_zoom_btn.clicked.connect(lambda _c=False: self.reset_zoom_pan("all"))
+        self.sync_zoom_btn.toggled.connect(self._on_sync_zoom_toggled)
+        self.swap_panels_btn.toggled.connect(self.set_swap_panels)
         self.quick_before_btn.clicked.connect(self.capture_before_snapshot)
         self.quick_after_btn.clicked.connect(self.capture_after_snapshot)
         self.quick_report_btn.clicked.connect(self.open_report_dialog)
@@ -666,7 +659,11 @@ class MainWindow(QMainWindow):
         # Viewport -> State/Compositor
         vp.viewport_resized.connect(self.compositor_thread.set_canvas_size)
         vp.zoom_pan_changed.connect(self._on_zoom_pan_changed)
+        vp.thermal_zoom_pan_changed.connect(self._on_thermal_zoom_pan_changed)
         vp.pip_rect_changed.connect(self._on_pip_rect_changed)
+        vp.swap_panels_requested.connect(self.toggle_swap_panels)
+        vp.split_ratio_changed.connect(self._on_split_ratio_changed)
+        vp.split_ratio_committed.connect(self._on_split_ratio_committed)
         vp.roi_changed.connect(self._on_roi_changed)
         vp.spot_pin_added.connect(self._on_spot_pin_added)
         vp.reticle_pin_requested.connect(self._pin_reticle)
@@ -684,6 +681,7 @@ class MainWindow(QMainWindow):
         cp.camera_selection_changed.connect(self._on_camera_selection_changed)
         cp.auto_power_mode_changed.connect(self._on_auto_power_mode_changed)
         cp.camera_aspect_mode_changed.connect(self._on_camera_aspect_mode_changed)
+        cp.thermal_aspect_mode_changed.connect(self._on_thermal_aspect_mode_changed)
         cp.camera_transform_changed.connect(self._on_camera_transform_changed)
         cp.camera_uvc_changed.connect(self._on_camera_uvc_changed)
         cp.camera_driver_settings_requested.connect(self._open_microscope_driver_settings)
@@ -966,6 +964,12 @@ class MainWindow(QMainWindow):
         self._push_state_to_compositor()
         self.cfg_mgr.save()
 
+    def _on_thermal_aspect_mode_changed(self, mode: str) -> None:
+        self.cfg.camera.thermal_aspect_mode = str(mode or "fit")
+        self._sync_state_from_config()
+        self._push_state_to_compositor()
+        self.cfg_mgr.save()
+
     def _on_camera_transform_changed(
         self,
         micro_h: bool,
@@ -1070,6 +1074,8 @@ class MainWindow(QMainWindow):
         self.cfg.display_mode = mode.value
         for m, btn in self.top_mode_btns.items():
             btn.setChecked(m == mode)
+        self.viewport.set_display_mode(mode)
+        self._refresh_zoom_label()
         self._apply_camera_power_states()
         self._push_state_to_compositor()
         self.cfg_mgr.save()
@@ -1101,8 +1107,12 @@ class MainWindow(QMainWindow):
         if self._kiosk_mode:
             return
         if self.isFullScreen():
-            self.showNormal()
+            if self._was_maximized_before_fullscreen:
+                self.showMaximized()
+            else:
+                self.showNormal()
         else:
+            self._was_maximized_before_fullscreen = self.isMaximized()
             self.showFullScreen()
 
     def _set_right_panel_tab(self, tab: str, *, show_dock: bool = False) -> None:
@@ -1218,20 +1228,99 @@ class MainWindow(QMainWindow):
         self.cfg.thermal.curve_auto_trigger = bool(enabled)
         self.cfg_mgr.save()
 
-    def reset_zoom_pan(self) -> None:
-        self._state.digital_zoom = 1.0
-        self._state.pan_norm_x = 0.5
-        self._state.pan_norm_y = 0.5
-        self.viewport.set_zoom_pan(1.0, 0.5, 0.5)
-        self.zoom_lbl.setText("Zoom: 1.0x")
+    def _refresh_zoom_label(self) -> None:
+        mz = float(self._state.digital_zoom)
+        tz = float(self._state.thermal_zoom)
+        mode = self._state.display_mode
+        if mode == DisplayMode.SPLIT_SCREEN:
+            sync_tag = " 🔗" if self._state.sync_zoom else ""
+            if self._state.swap_panels:
+                self.zoom_lbl.setText(f"T:{tz:.1f}x | 4K:{mz:.1f}x{sync_tag}")
+            else:
+                self.zoom_lbl.setText(f"4K:{mz:.1f}x | T:{tz:.1f}x{sync_tag}")
+        elif mode == DisplayMode.PIP:
+            sync_tag = " 🔗" if self._state.sync_zoom else ""
+            if self._state.swap_panels:
+                self.zoom_lbl.setText(f"T:{tz:.1f}x | PiP 4K:{mz:.1f}x{sync_tag}")
+            else:
+                self.zoom_lbl.setText(f"4K:{mz:.1f}x | T:{tz:.1f}x{sync_tag}")
+        elif mode == DisplayMode.THERMAL_ONLY:
+            self.zoom_lbl.setText(f"Termal: {tz:.1f}x")
+        else:
+            self.zoom_lbl.setText(f"Zoom: {mz:.1f}x")
+
+    def reset_zoom_pan(self, target: str = "all") -> None:
+        clean = str(target or "all").lower()
+        if clean in ("all", "micro"):
+            self._state.digital_zoom = 1.0
+            self._state.pan_norm_x = 0.5
+            self._state.pan_norm_y = 0.5
+            self.viewport.set_zoom_pan(1.0, 0.5, 0.5)
+        if clean in ("all", "thermal"):
+            self._state.thermal_zoom = 1.0
+            self._state.thermal_pan_nx = 0.5
+            self._state.thermal_pan_ny = 0.5
+            self.viewport.set_thermal_zoom_pan(1.0, 0.5, 0.5)
+        self._refresh_zoom_label()
         self._push_state_to_compositor()
 
     def _on_zoom_pan_changed(self, zoom: float, pan_nx: float, pan_ny: float) -> None:
         self._state.digital_zoom = zoom
         self._state.pan_norm_x = pan_nx
         self._state.pan_norm_y = pan_ny
-        self.zoom_lbl.setText(f"Zoom: {zoom:.1f}x")
+        self._refresh_zoom_label()
         self._push_state_to_compositor()
+
+    def _on_thermal_zoom_pan_changed(self, zoom: float, pan_nx: float, pan_ny: float) -> None:
+        self._state.thermal_zoom = zoom
+        self._state.thermal_pan_nx = pan_nx
+        self._state.thermal_pan_ny = pan_ny
+        self._refresh_zoom_label()
+        self._push_state_to_compositor()
+
+    def _on_sync_zoom_toggled(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        self._state.sync_zoom = flag
+        self.viewport.set_sync_zoom(flag)
+        self._refresh_zoom_label()
+        self._push_state_to_compositor()
+        self.viewport.show_toast(
+            "4K + Termal Senkron Zoom Açık" if flag else "Kamera Zoom'ları Bağımsız"
+        )
+
+    def toggle_swap_panels(self) -> None:
+        self.set_swap_panels(not self._state.swap_panels)
+
+    def set_swap_panels(self, swapped: bool) -> None:
+        flag = bool(swapped)
+        self._state.swap_panels = flag
+        self.cfg.swap_camera_panels = flag
+        self.swap_panels_btn.blockSignals(True)
+        self.swap_panels_btn.setChecked(flag)
+        self.swap_panels_btn.blockSignals(False)
+        self.viewport.set_swap_panels(flag)
+        self._refresh_zoom_label()
+        self._push_state_to_compositor()
+        self.cfg_mgr.save()
+        if self._state.display_mode == DisplayMode.PIP:
+            msg = "PiP Değiştirildi: Termal Tam Ekran | 4K PiP" if flag else "PiP Normal: 4K Tam Ekran | Termal PiP"
+        else:
+            msg = "Paneller Değiştirildi: Termal (Sol) | 4K (Sağ)" if flag else "Paneller Normal: 4K (Sol) | Termal (Sağ)"
+        self.viewport.show_toast(msg)
+
+    def _on_split_ratio_changed(self, ratio: float) -> None:
+        clamped = max(0.30, min(0.70, float(ratio)))
+        self._state.split_ratio = clamped
+        self.viewport.set_split_ratio(clamped)
+        self._push_state_to_compositor()
+
+    def _on_split_ratio_committed(self, ratio: float) -> None:
+        clamped = max(0.30, min(0.70, float(ratio)))
+        self._state.split_ratio = clamped
+        self.cfg.split_ratio = clamped
+        self.viewport.set_split_ratio(clamped)
+        self._push_state_to_compositor()
+        self.cfg_mgr.save()
 
     def _on_pip_rect_changed(self, rect_norm: list[float]) -> None:
         self._state.pip_rect_norm = list(rect_norm)
@@ -1528,7 +1617,12 @@ class MainWindow(QMainWindow):
             meta = self.compositor_thread.get_latest_meta()
             cw = meta.canvas_w if meta else 1280
             ch = meta.canvas_h if meta else 720
-            ref_w = cw // 2 if (meta and meta.display_mode in (DisplayMode.SPLIT_SCREEN, DisplayMode.SPLIT_FREEZE)) else cw
+            if meta and meta.micro_dst_rect is not None:
+                ref_w = meta.micro_dst_rect[2]
+            elif meta and meta.display_mode in (DisplayMode.SPLIT_SCREEN, DisplayMode.SPLIT_FREEZE):
+                ref_w = cw // 2
+            else:
+                ref_w = cw
             p1 = (p1n[0] * cw, p1n[1] * ch)
             p2 = (p2n[0] * cw, p2n[1] * ch)
             try:
@@ -1789,9 +1883,19 @@ class MainWindow(QMainWindow):
         )
         dlg.exec()
 
+    def _restore_window_presentation(self) -> None:
+        if self._kiosk_mode or self._restore_fullscreen:
+            self.showFullScreen()
+        elif self._restore_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+
     # ---- Tray / Sleep / Lifecycle Management ----
     def enter_sleep_mode(self) -> None:
         """Stop recording, release hardware cameras, and hide window to system tray."""
+        self._restore_fullscreen = self.isFullScreen()
+        self._restore_maximized = self.isMaximized()
         self._stop_recording()
         self._sleeping = True
         self.thermal_curve_panel.set_external_paused(True)
@@ -1809,7 +1913,7 @@ class MainWindow(QMainWindow):
         self.compositor_thread.set_sleeping(False)
         if self.tray:
             self.tray.set_status("Çalışıyor")
-        self.showNormal()
+        self._restore_window_presentation()
         self.raise_()
         self.activateWindow()
 
@@ -1829,7 +1933,7 @@ class MainWindow(QMainWindow):
 
     def _confirm_and_exit(self) -> None:
         if self._sleeping:
-            self.showNormal()
+            self._restore_window_presentation()
             self.raise_()
         ans = QMessageBox.question(
             self,
@@ -1930,6 +2034,8 @@ class MainWindow(QMainWindow):
             self._state.display_mode = DisplayMode.MICROSCOPE_ONLY
             for m, btn in self.top_mode_btns.items():
                 btn.setChecked(m == DisplayMode.MICROSCOPE_ONLY)
+            self.viewport.set_display_mode(DisplayMode.MICROSCOPE_ONLY)
+            self._refresh_zoom_label()
             self._apply_camera_power_states()
             self._push_state_to_compositor()
 
@@ -1989,7 +2095,14 @@ class MainWindow(QMainWindow):
         if self._component_lens_active:
             self._rotate_component_roi()
             return
-        self.reset_zoom_pan()
+        if not self._state.sync_zoom and self._state.display_mode in (
+            DisplayMode.THERMAL_ONLY,
+            DisplayMode.SPLIT_SCREEN,
+            DisplayMode.PIP,
+        ):
+            self.reset_zoom_pan(self.viewport.hover_zoom_target())
+        else:
+            self.reset_zoom_pan("all")
 
     def _handle_s_shortcut(self) -> None:
         if self._component_lens_active:
@@ -2207,7 +2320,15 @@ class MainWindow(QMainWindow):
 
     def _learn_component_to_db(self, entry: dict[str, Any]) -> None:
         base_url = self._elektro_base_url()
-        elektro_cli = ElektroClient(base_url=base_url, timeout_sec=2.5) if base_url else None
+        elektro_cli = (
+            ElektroClient(
+                base_url=base_url,
+                timeout_sec=2.5,
+                access_token=self._elektro_access_token(),
+            )
+            if base_url
+            else None
+        )
         dlg = ComponentLearnDialog(
             initial_entry=entry,
             parent=self,
@@ -2271,6 +2392,9 @@ class MainWindow(QMainWindow):
     def _elektro_base_url(self) -> str:
         return str(self.cfg.component_lens.inventory_endpoint_url or "").strip() or "http://127.0.0.1:8765"
 
+    def _elektro_access_token(self) -> str:
+        return str(getattr(self.cfg.component_lens, "inventory_api_token", "") or "").strip()
+
     def _query_elektro_for_current(self) -> None:
         url = str(self.cfg.component_lens.inventory_endpoint_url or "").strip()
         if not url:
@@ -2289,6 +2413,7 @@ class MainWindow(QMainWindow):
             part_number=part,
             marking_code=code,
             equivalents=eq,
+            access_token=self._elektro_access_token(),
             parent=self,
         )
         worker.finished_search.connect(self.component_lens_panel.display_elektro_result)
@@ -2296,7 +2421,11 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _adjust_elektro_stock(self, barcode: str, delta: float) -> None:
-        client = ElektroClient(base_url=self._elektro_base_url(), timeout_sec=3.0)
+        client = ElektroClient(
+            base_url=self._elektro_base_url(),
+            timeout_sec=3.0,
+            access_token=self._elektro_access_token(),
+        )
         res = client.adjust_stock(barcode=barcode, delta=delta, note="ThermalScope Tamir")
         if res.get("ok"):
             nq = res.get("new_quantity", 0)
@@ -2310,7 +2439,11 @@ class MainWindow(QMainWindow):
         if dlg.exec() != dlg.DialogCode.Accepted:
             return
         p = dlg.result_payload()
-        client = ElektroClient(base_url=self._elektro_base_url(), timeout_sec=3.0)
+        client = ElektroClient(
+            base_url=self._elektro_base_url(),
+            timeout_sec=3.0,
+            access_token=self._elektro_access_token(),
+        )
         res = client.quick_add_stock(**p)
         if res.get("ok"):
             self.viewport.show_toast(f"Elektro'ya eklendi: {p['stok_adi']}")
@@ -2324,7 +2457,11 @@ class MainWindow(QMainWindow):
         part = str(payload.get("part_number", "")).strip()
 
         if ep:
-            res = ElektroClient(base_url=ep, timeout_sec=2.5).search_component(
+            res = ElektroClient(
+                base_url=ep,
+                timeout_sec=2.5,
+                access_token=self._elektro_access_token(),
+            ).search_component(
                 part_number=part or code,
                 marking_code=code,
                 equivalents=str((self.component_lens_panel.selected_match() or {}).get("equivalents") or ""),

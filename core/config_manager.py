@@ -51,6 +51,7 @@ class CameraConfig:
     thermal_flip_h: bool = False
     thermal_flip_v: bool = False
     thermal_rotation: int = 0
+    thermal_aspect_mode: str = "fit"  # "fit" (preserve ratio), "fill" (crop), "stretch"
 
 
 @dataclass
@@ -154,12 +155,15 @@ class ComponentLensConfig:
     keep_thermal_active: bool = True
     keep_panel_open_after_exit: bool = True
     inventory_endpoint_url: str = "http://127.0.0.1:8765"
+    inventory_api_token: str = ""
 
 
 @dataclass
 class AppConfig:
     kiosk_mode: bool = False
     display_mode: str = "OVERLAY"
+    swap_camera_panels: bool = False
+    split_ratio: float = 0.5
     pip_rect_norm: list[float] = field(default_factory=lambda: [0.66, 0.62, 0.31, 0.34])
     active_alignment_profile: str = "Varsayılan"
     active_ruler_profile: str = "Genel PCB (1x)"
@@ -222,6 +226,11 @@ class ConfigManager:
         cfg = AppConfig()
         cfg.kiosk_mode = bool(raw.get("kiosk_mode", cfg.kiosk_mode))
         cfg.display_mode = str(raw.get("display_mode", cfg.display_mode))
+        cfg.swap_camera_panels = bool(raw.get("swap_camera_panels", cfg.swap_camera_panels))
+        try:
+            cfg.split_ratio = max(0.30, min(0.70, float(raw.get("split_ratio", cfg.split_ratio) or 0.5)))
+        except (TypeError, ValueError):
+            cfg.split_ratio = 0.5
         pip = raw.get("pip_rect_norm")
         if isinstance(pip, list) and len(pip) == 4:
             cfg.pip_rect_norm = [float(x) for x in pip]
